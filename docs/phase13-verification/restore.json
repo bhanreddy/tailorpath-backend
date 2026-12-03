@@ -1,0 +1,14 @@
+{
+  "postgres": "18.3",
+  "restoreSeconds": 1.11,
+  "catalogProducts": 5,
+  "fixtureUsers": 4,
+  "publishedProducts": 4,
+  "inventoryRows": 6,
+  "bucketMetadata": 13,
+  "publicForeignKeys": 521,
+  "protectedViewAccessibleToAnon": false,
+  "restoredReadiness": 200,
+  "restoredProductBrowse": 200,
+  "storageFileBodiesRestored": false
+}

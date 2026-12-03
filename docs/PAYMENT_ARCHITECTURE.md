@@ -1,0 +1,13 @@
+# Payments and reconciliation
+
+Set `COMMERCE_CHECKOUT_ENABLED=true` and configure `PAYMENT_PROVIDER=razorpay`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in the API and worker. Use an approved separate Razorpay Test Mode account for verification. Authorize the actual checkout and mobile app identifiers in the merchant account before deployment. The public client receives the publishable ID and an already-created provider order. It never receives provider secrets.
+
+The worker records its intent claim before sending create-order. An unknown create result is recovered by the same business receipt. Checkout callbacks are signed and independently fetched by payment ID. Order recovery can fetch authoritative payments after a reload. Only a matching captured INR amount can confirm an unexpired order. A late or duplicate capture is held for reconciliation and a bounded refund request.
+
+The webhook requires the official event ID and an HMAC over exact raw JSON bytes. An HTTP 202 means the event and job are durable. Duplicate IDs with the same digest replay safely. An ID with a different digest is rejected. The inbox stores normalized references and the digest. Its worker applies capture or refund events and limits retries for unmapped events. The signed provider event plus internal mapping are the processing inputs.
+
+The worker sweeps every minute. It requeues missed expiry, checks pending provider orders up to two days, checks processing refunds up to fourteen days, and exposes exhausted jobs in the reconciliation queue. Checkout receipt recovery stops after repeated authoritative misses. Investigate unknown provider references and resolve a discrepancy only after comparing provider and order records. Refund approvals use independent finance approval and a stable provider refund idempotency key.
+
+COD has a separate switch and a configured vendor-location and PIN tariff. A courier evidence record represents collection. A second finance operator reconciles remittance evidence. Vendor charges reflect uncancelled lines. The operational COD journal recognizes verified remittance and the parent payment becomes captured when all remaining vendor groups are remitted.
+
+Sources for provider configuration and events. [Razorpay orders](https://razorpay.com/docs/api/orders/create/), [receipt search](https://razorpay.com/docs/api/orders/fetch-all/), [webhook signature validation](https://hdfcbank-collectnow-docs.razorpay.com/webhooks/validate-test/), [idempotent refunds](https://hdfcbank-collectnow-docs.razorpay.com/api/refunds/normal-refunds-idempotent/), [native Checkout](https://razorpay.com/docs/payments/payment-gateway/react-native-integration/standard/integration-steps-android/).

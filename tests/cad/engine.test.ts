@@ -12,7 +12,7 @@ describe('CAD Parametric Pattern Engine (Deterministic Math)', () => {
     expect(cmToUnit(91.44, 'in')).toBe(36);
   });
 
-  it('matches the Senior Pattern Maker Size 36 Princess Blouse reference fixture within 0.15cm', () => {
+  it('matches the legacy Size 36 blouse arithmetic fixture within 0.15cm', () => {
     const output = calculatePrincessBlousePattern({
       bust_cm: 91.5,
       waist_cm: 76.0,
@@ -26,7 +26,7 @@ describe('CAD Parametric Pattern Engine (Deterministic Math)', () => {
       allow_grain_rotation: false,
     });
 
-    expect(output.verificationStatus).toBe('verified');
+    expect(output.verificationStatus).toBe('experimental');
     expect(Math.abs(output.computedMetricsCm['quarter_bust_with_ease_cm']! - 24.13)).toBeLessThanOrEqual(0.15);
     expect(Math.abs(output.computedMetricsCm['quarter_waist_cm']! - 19.0)).toBeLessThanOrEqual(0.15);
     expect(Math.abs(output.computedMetricsCm['armhole_depth_cm']! - 16.4)).toBeLessThanOrEqual(0.15);

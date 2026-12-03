@@ -1,4 +1,5 @@
-import express, { type Request, type Response, type Router } from 'express';
+import { createHash } from 'node:crypto';
+import express, { type Request, type Response, type Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { ConflictError, ForbiddenError, NotFoundError, ServiceUnavailableError, UnauthorizedError } from '../../core/errors.js';
 import type { AuthContext } from '../../core/express.d.js';
@@ -6,6 +7,7 @@ import { getRequestId, sendSuccess } from '../../core/http.js';
 import { ApiErrorSchema, openApiRegistry } from '../../core/openapi.js';
 import type { DatabaseClient } from '../../database/pool.js';
 import { getPool } from '../../database/pool.js';
+import { adminSession, requireAnyAdminPermission } from '../../middleware/adminAccess.js';
 import { sensitiveActionRateLimiter } from '../../middleware/rateLimit.js';
 
 export const id = z.uuid();
@@ -57,12 +59,15 @@ interface Context {
   requestId: string;
 }
 
+export const routeAuthentication = new WeakMap<Router, RequestHandler>();
+export const routeOptionalAuthentication = new WeakMap<Router, RequestHandler>();
+
 export function route<B extends z.ZodType = z.ZodUndefined, Q extends z.ZodObject = z.ZodObject, Guest extends boolean = false>(
   router: Router, override: DatabaseClient | null | undefined,
   config: {
     method: Method; path: string; title: string; tag: string; body?: B; query?: Q;
-    output?: z.ZodType; status?: 200 | 201 | 202; permission?: string;
-    raw?: 'avatar' | 'document'; sensitive?: boolean; guest?: Guest;
+    output?: z.ZodType; status?: 200 | 201 | 202 | 302; permission?: string; responseType?: 'csv' | 'redirect'; idempotency?: boolean;
+    raw?: 'avatar' | 'document'; sensitive?: boolean; optionalAuth?: boolean; guest?: Guest; slugParam?: boolean; handleParam?:boolean; publicMaxAge?: number;
   },
   handler: (context: Omit<Context, 'auth'> & {
     auth: Guest extends true ? AuthContext | undefined : AuthContext;
@@ -72,9 +77,11 @@ export function route<B extends z.ZodType = z.ZodUndefined, Q extends z.ZodObjec
   }) => Promise<unknown> | unknown
 ) {
   const params = z.object(Object.fromEntries(
-    [...config.path.matchAll(/:([A-Za-z]+)/g)].map((match) => [match[1], id])
+    [...config.path.matchAll(/:([A-Za-z]+)/g)].map((match) => [match[1], config.handleParam && match[1] === 'slug' ? z.string().regex(/^[a-z0-9_]{3,32}$/) : config.slugParam && match[1] === 'slug' ? z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(80) : id])
   ));
   const status = config.status ?? 200;
+  const adminRoute = config.path.startsWith('/admin/');
+  const stepUp = adminRoute && (config.method !== 'get' || config.sensitive);
   const path = config.path.replace(/:([A-Za-z]+)/g, '{$1}');
   const key = config.method + path;
   if (!documented.has(key)) {
@@ -82,9 +89,10 @@ export function route<B extends z.ZodType = z.ZodUndefined, Q extends z.ZodObjec
       code, { description: 'Request rejected', content: { 'application/json': { schema: ApiErrorSchema } } },
     ]));
     openApiRegistry.registerPath({
-      method: config.method, path, tags: [config.tag], summary: config.title, security: config.guest ? [] : [{ BearerAuth: [] }],
+      method: config.method, path, tags: [config.tag], summary: config.title, security: config.optionalAuth ? [{},{BearerAuth:[]}] : config.guest ? [] : [{ BearerAuth: [] }],
       request: {
         params, query: config.query,
+        ...(config.idempotency ? { headers: z.object({ 'Idempotency-Key':id }) } : {}),
         ...(config.body ? { body: { required: true, content: { 'application/json': { schema: config.body } } } } : {}),
         ...(config.raw ? {
           body: {
@@ -97,9 +105,12 @@ export function route<B extends z.ZodType = z.ZodUndefined, Q extends z.ZodObjec
       },
       responses: {
         ...errors,
-        [status]: { description: 'Success', content: { 'application/json': {
-          schema: z.object({ data: config.output ?? entity, requestId: z.string() }),
-        } } },
+        [status]: config.responseType==='redirect'
+          ? { description:'Redirect to the signed Storage image',headers:{ Location:{ schema:{ type:'string',format:'uri' } } } }
+          : config.responseType==='csv' ? { description:'CSV template',content:{ 'text/csv':{ schema:z.string() } } }
+          : { description: 'Success', content: { 'application/json': {
+            schema: z.object({ data: config.output ?? entity, requestId: z.string() }),
+          } } },
       },
     });
     documented.add(key);
@@ -107,24 +118,36 @@ export function route<B extends z.ZodType = z.ZodUndefined, Q extends z.ZodObjec
 
   router[config.method](
     config.path,
-    ...(config.sensitive || config.raw ? [sensitiveActionRateLimiter] : []),
+    ...(!config.guest && routeAuthentication.has(router) ? [routeAuthentication.get(router)!] : []),
+    ...(config.optionalAuth && routeOptionalAuthentication.has(router) ? [routeOptionalAuthentication.get(router)!] : []),
+    ...(config.sensitive || config.raw || stepUp ? [sensitiveActionRateLimiter] : []),
     ...(config.raw ? [express.raw({
       type: uploadContentTypes, limit: config.raw === 'avatar' ? '5mb' : '10mb', inflate: false,
     })] : []),
     async (request: Request, response: Response) => {
       const auth = request.auth;
+      if (auth || !config.guest) response.set('Cache-Control', 'private, no-store');
       if (!auth && !config.guest) throw new UnauthorizedError();
-      if (auth && config.permission && (await rows<{ allowed: boolean }>(
-        override ?? requireDatabase(), 'SELECT public.identity_has_permission($1,$2) AS allowed', [auth.userId, config.permission]
-      ))[0]?.allowed !== true) throw new ForbiddenError();
       const db = override ?? requireDatabase();
+      if (adminRoute) {
+        if (!auth) throw new UnauthorizedError();
+        if (config.permission) await requireAnyAdminPermission(db, auth.userId, [config.permission]);
+        await adminSession(db, auth, stepUp);
+      } else if (auth && config.permission && (await rows<{ allowed: boolean }>(
+        db, 'SELECT public.identity_has_permission($1,$2) AS allowed', [auth.userId, config.permission]
+      ))[0]?.allowed !== true) throw new ForbiddenError();
       const data = await handler({
         request, response, auth: auth as Guest extends true ? AuthContext | undefined : AuthContext, db, requestId: getRequestId(request, response),
         body: config.body?.parse(request.body) as z.output<B>,
         query: (config.query?.parse(request.query) ?? {}) as z.output<Q>,
         params: params.parse(request.params) as Record<string, string>,
       });
-      sendSuccess(request, response, data, { statusCode: status });
+      if (!response.headersSent && config.guest && config.method==='get' && config.publicMaxAge) {
+        const tag=createHash('sha256').update(JSON.stringify(data)).digest('base64url');
+        response.set('ETag','W/"'+tag+'"').set('Cache-Control','public, max-age='+config.publicMaxAge+', must-revalidate');
+        if (request.fresh) { response.status(304).end();return; }
+      }
+      if (!response.headersSent) sendSuccess(request, response, data, { statusCode: status });
     }
   );
 }

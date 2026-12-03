@@ -116,5 +116,5 @@ A single authenticated user account (`profiles`) can hold multiple role assignme
 | Module B: Marketplace Catalog & Checkout | **Planned** | Schema + API contracts designed; vertical slices 2–3 |
 | Module C: On-Demand Sewing Machine Services | **Planned** | Schema + state machine designed; vertical slice 4 |
 | Module D: TailorPath Studio ERP | **Planned** | Schema + prototype dashboard/orders built; vertical slice 5 |
-| Module E: Cutting CAD Engine | **Implemented (Core Math + Skia Prototype)** | Deterministic Blouse & Kurti math unit-tested; full template suite & worker PDF export in slice 6 |
+| Module E: Cutting CAD Engine | **Implemented for evaluation** | Shared millimeter engine, reference panels, immutable projects, marker planning and vector evaluation exports. Garment cutting requires drafting and fit evidence. |
 | Modules F–O (Videos, Local, Academy, Partner, B2B, Finance, Admin, Analytics) | **Designed** | Database tables, RLS, API contracts, and roadmap complete; vertical slices 7–13 |

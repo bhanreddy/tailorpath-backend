@@ -1,0 +1,7 @@
+# Service finance
+
+Service charges use existing payments with a purpose link to a booking, appointment or exact quote. Worker claims, Razorpay receipts, callback verification, signed webhook processing, reconciliation, refunds and immutable balanced postings use the existing infrastructure. Capture and appointment expiry acquire the same booking lock. Late or duplicate captures create a reviewed refund request instead of granting a second visit.
+
+A disclosed commission snapshot is frozen with the work order. Rules support technician, service business and service category scopes, percentage plus flat commission, configured commission tax and part-value exclusion. Gross uses captured and allocated payments less processed refunds. Settlement preparation requires customer-confirmed work and the configured hold period. A second finance operator approves it. Buyers, the technician, and the technician's business members cannot approve their own statement. An open service dispute places a prepared or approved statement on hold.
+
+The completion report contains the inspection, approved lines, payment references and applicable warranty. The existing PDF and private invoice bucket infrastructure generates an immutable snapshot and a 60-second download link. The customer completion record is an operational document. Statutory service invoices require an approved seller identity and GST treatment. Provider transfer, optional cash collection, incentive funding and statutory reconciliation remain open.

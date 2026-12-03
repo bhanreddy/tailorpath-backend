@@ -1,0 +1,55 @@
+{
+  "total": {
+    "concurrency": 64,
+    "requestsPerSecond": 2328.95,
+    "samples": 700,
+    "p50Ms": 24.46,
+    "p95Ms": 44.27,
+    "p99Ms": 51.23,
+    "nonSuccess": 0
+  },
+  "endpoints": {
+    "/catalog/home": {
+      "samples": 100,
+      "p50Ms": 22.97,
+      "p95Ms": 35.41,
+      "p99Ms": 44.49,
+      "nonSuccess": 0
+    },
+    "/products?limit=24": {
+      "samples": 200,
+      "p50Ms": 23.35,
+      "p95Ms": 36.94,
+      "p99Ms": 43.88,
+      "nonSuccess": 0
+    },
+    "/search?q=sewing&limit=24": {
+      "samples": 100,
+      "p50Ms": 38.04,
+      "p95Ms": 51.73,
+      "p99Ms": 52.8,
+      "nonSuccess": 0
+    },
+    "/search/suggestions?q=sewing": {
+      "samples": 100,
+      "p50Ms": 22.84,
+      "p95Ms": 34.43,
+      "p99Ms": 43.08,
+      "nonSuccess": 0
+    },
+    "/services/catalog?limit=12": {
+      "samples": 100,
+      "p50Ms": 24.52,
+      "p95Ms": 40.62,
+      "p99Ms": 42.07,
+      "nonSuccess": 0
+    },
+    "/videos/feed?limit=12": {
+      "samples": 100,
+      "p50Ms": 23.66,
+      "p95Ms": 35.39,
+      "p99Ms": 43.49,
+      "nonSuccess": 0
+    }
+  }
+}

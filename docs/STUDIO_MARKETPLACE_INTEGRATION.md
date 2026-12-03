@@ -1,0 +1,7 @@
+# Studio marketplace integration
+
+The marketplace request is the customer-facing booking record. The accepted immutable Studio quotation points to the ERP order and preserves the full commercial snapshot. A transaction locks the request and Studio capacity before resolving a CRM contact, creating the order and its garments, linking the quotation, confirming the order and superseding competing quotes. The acceptance must include explicit sharing of the customer's verified name and phone. An existing unverified or ambiguous phone record requires a Studio operator to resolve it.
+
+Studio revalidates the price list and compared line totals, base rates and tax before confirming. The customer sees only their linked order, approved scope, measurement consent, production timeline, connected appointments, manual payments, issued documents, fabric receipts and alteration cases. Staff use the existing Studio app. Marketplace records are identified in the Studio order screens. The permissioned Cutting CAD handoff uses the same garment ID and recorded measurement revision. Experimental templates retain their existing restrictions.
+
+Commerce product purchases still use one checkout ledger. Marketplace tailoring orders currently carry no online advance or commission. Studio manual receipts and reversals remain the accounting source for those agreements. Pending business decisions include merchant of record, approval of advance and balance policies, commission contract and settlement, and the treatment of final bills and refunds. [Studio finance](STUDIO_FINANCE.md).

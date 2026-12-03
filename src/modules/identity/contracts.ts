@@ -11,7 +11,7 @@ export const currencies = z.enum(['INR', 'USD', 'EUR', 'GBP']);
 export const orgTypes = z.enum(['tailor_business', 'boutique', 'local_store', 'vendor', 'wholesale_supplier',
   'service_business', 'institution', 'training_institute', 'garment_manufacturer', 'creator_studio']);
 export const memberRole = z.enum(['manager', 'staff', 'accountant', 'dispatch']);
-export const partnerType = z.enum(['tailor_business', 'boutique', 'vendor', 'technician', 'creator', 'trainer', 'local_store']);
+export const partnerType = z.enum(['tailor_business', 'boutique', 'vendor', 'technician', 'creator', 'trainer', 'local_store', 'institution']);
 export const applicationStatus = z.enum(['draft','submitted','under_review','changes_requested','resubmitted','approved',
   'rejected','suspended','withdrawn','reverification_required']);
 export const coordinateShape = {
@@ -70,6 +70,7 @@ const contact = { name: text(), description: text(2400), contact_email: email.op
 const experience = { years: z.number().int().min(0).max(80), specialties: text(600) };
 const location = { city: text(), state: text(), pin_code: pin };
 export const applicationPayloads = {
+  institution: z.strictObject({ ...contact, ...location, institution_type: text(80), registration_reference: text(80).optional() }),
   tailor_business: z.strictObject({ ...contact, ...experience, ...location, verification_note: text(480).optional() }),
   boutique: z.strictObject({ ...contact, ...experience, ...location, verification_note: text(480).optional() }),
   vendor: z.strictObject({ ...contact, ...location, business_type: text(), categories: text(480), fulfillment: text(480),

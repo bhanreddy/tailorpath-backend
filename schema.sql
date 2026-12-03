@@ -3548,3 +3548,12322 @@ BEGIN
   END IF;
 END $$;
 -- <<< END MIGRATION: 0011_android_push_notifications.sql
+
+-- >>> BEGIN MIGRATION: 0012_marketplace_catalog.sql
+-- Extend the foundation marketplace tables and preserve existing identifiers.
+ALTER TABLE public.categories ADD COLUMN is_featured boolean NOT NULL DEFAULT false;
+ALTER TABLE public.brands ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+CREATE TRIGGER trg_brands_updated_at BEFORE UPDATE ON public.brands FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+-- An advisory transaction lock serializes hierarchy edits from different operators.
+CREATE FUNCTION public.market_category_tree_guard() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.parent_id IS NULL OR (TG_OP='UPDATE' AND NEW.parent_id IS NOT DISTINCT FROM OLD.parent_id) THEN RETURN NEW; END IF;
+ PERFORM pg_advisory_xact_lock(21083003);
+ IF NEW.parent_id=NEW.id OR EXISTS (
+   WITH RECURSIVE ancestors AS (
+     SELECT id,parent_id FROM public.categories WHERE id=NEW.parent_id
+     UNION
+     SELECT c.id,c.parent_id FROM public.categories c JOIN ancestors a ON a.parent_id=c.id
+   ) SELECT 1 FROM ancestors WHERE id=NEW.id
+ ) THEN RAISE EXCEPTION 'A category cannot be its own ancestor' USING ERRCODE='TP409'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_market_category_tree BEFORE INSERT OR UPDATE OF parent_id ON public.categories
+ FOR EACH ROW EXECUTE FUNCTION public.market_category_tree_guard();
+
+CREATE VIEW public.market_categories AS
+WITH RECURSIVE tree AS (
+ SELECT c.*,ARRAY[c.id] AS path_ids,ARRAY[c.slug] AS path_slugs,ARRAY[c.name] AS path_names
+ FROM public.categories c WHERE c.parent_id IS NULL AND c.is_active
+ UNION ALL
+ SELECT c.*,t.path_ids||c.id,t.path_slugs||c.slug,t.path_names||c.name
+ FROM public.categories c JOIN tree t ON c.parent_id=t.id WHERE c.is_active
+)
+SELECT * FROM tree;
+
+ALTER TABLE public.products
+ ADD COLUMN proposed_by_vendor_id uuid REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ ADD COLUMN manufacturer text, ADD COLUMN model_number text, ADD COLUMN country_of_origin char(2),
+ ADD COLUMN warranty text, ADD COLUMN care_instructions text, ADD COLUMN compatibility text,
+ ADD COLUMN condition text NOT NULL DEFAULT 'new' CHECK (condition IN ('new','refurbished','used')),
+ ADD COLUMN published_at timestamptz,
+ ADD COLUMN revision integer NOT NULL DEFAULT 1 CHECK (revision>0);
+ALTER TABLE public.products DROP CONSTRAINT products_moderation_status_check;
+ALTER TABLE public.products ADD CHECK (moderation_status IN
+ ('draft','pending','submitted','under_review','approved','published','changes_requested','rejected','unpublished','archived'));
+ALTER TABLE public.products ALTER COLUMN moderation_status SET DEFAULT 'draft';
+UPDATE public.products SET published_at=created_at WHERE moderation_status='approved';
+CREATE INDEX market_products_vendor ON public.products(proposed_by_vendor_id,id);
+CREATE INDEX market_products_brand ON public.products(brand_id,id);
+CREATE INDEX market_products_published ON public.products(published_at DESC,id DESC)
+ WHERE moderation_status IN ('published','approved') AND deleted_at IS NULL;
+
+CREATE TABLE public.product_revisions (
+ product_id uuid NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+ revision integer NOT NULL, snapshot jsonb NOT NULL,
+ actor_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(product_id,revision)
+);
+INSERT INTO public.product_revisions(product_id,revision,snapshot)
+ SELECT id,revision,to_jsonb(p)-'search_vector' FROM public.products p;
+
+CREATE TABLE public.catalog_review_history (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ product_id uuid NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+ revision integer NOT NULL, previous_status text NOT NULL, next_status text NOT NULL,
+ actor_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL, reason text,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ FOREIGN KEY(product_id,revision) REFERENCES public.product_revisions(product_id,revision)
+);
+CREATE INDEX market_reviews_product ON public.catalog_review_history(product_id,created_at DESC);
+
+ALTER TABLE public.product_attributes ADD COLUMN is_searchable boolean NOT NULL DEFAULT true;
+CREATE TABLE public.category_attributes (
+ category_id uuid NOT NULL REFERENCES public.categories(id) ON DELETE CASCADE,
+ attribute_id uuid NOT NULL REFERENCES public.product_attributes(id) ON DELETE RESTRICT,
+ required boolean NOT NULL DEFAULT false, variant boolean NOT NULL DEFAULT false,
+ sort_order integer NOT NULL DEFAULT 0, PRIMARY KEY(category_id,attribute_id)
+);
+CREATE TABLE public.attribute_options (
+ attribute_id uuid NOT NULL REFERENCES public.product_attributes(id) ON DELETE CASCADE,
+ value text NOT NULL CHECK (btrim(value)<>''), label text NOT NULL, PRIMARY KEY(attribute_id,value)
+);
+CREATE INDEX market_product_attribute_filter ON public.product_attribute_values(attribute_id,value_text,product_id);
+
+CREATE TABLE public.measurement_units (
+ code text PRIMARY KEY, dimension text NOT NULL CHECK (dimension IN ('count','length','mass')),
+ base_factor numeric NOT NULL CHECK (base_factor>0), fractional boolean NOT NULL
+);
+INSERT INTO public.measurement_units VALUES
+ ('piece','count',1,false),('pair','count',2,false),('set','count',1,false),('pack','count',1,false),
+ ('box','count',1,false),('spool','count',1,false),('roll','count',1,false),
+ ('meter','length',1,true),('centimeter','length',0.01,true),('yard','length',0.9144,true),
+ ('kilogram','mass',1000,true),('gram','mass',1,true);
+
+ALTER TABLE public.product_variants ADD COLUMN inventory_unit text NOT NULL DEFAULT 'piece' REFERENCES public.measurement_units(code),
+ ADD COLUMN specifications jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(specifications)='object'),
+ ADD COLUMN combination jsonb CHECK (combination IS NULL OR jsonb_typeof(combination)='object'),
+ ADD CONSTRAINT market_variant_product_unique UNIQUE(id,product_id);
+CREATE FUNCTION public.market_variant_combination_key(values_by_code jsonb) RETURNS jsonb
+ LANGUAGE sql IMMUTABLE STRICT SET search_path=pg_catalog,public AS $$
+ SELECT COALESCE(jsonb_object_agg(key,lower(btrim(value))),'{}') FROM jsonb_each_text(values_by_code)
+$$;
+REVOKE ALL ON FUNCTION public.market_variant_combination_key(jsonb),public.market_category_tree_guard()
+ FROM PUBLIC,anon,authenticated;
+CREATE UNIQUE INDEX market_variant_combination ON public.product_variants(product_id,public.market_variant_combination_key(combination))
+ WHERE combination IS NOT NULL AND is_active;
+CREATE TABLE public.variant_attribute_values (
+ variant_id uuid NOT NULL REFERENCES public.product_variants(id) ON DELETE CASCADE,
+ attribute_id uuid NOT NULL REFERENCES public.product_attributes(id) ON DELETE RESTRICT,
+ value_text text NOT NULL, PRIMARY KEY(variant_id,attribute_id)
+);
+CREATE INDEX market_variant_attribute_filter ON public.variant_attribute_values(attribute_id,value_text,variant_id);
+
+-- Media remains private. Public reads only return approved image identifiers.
+ALTER TABLE public.product_media ALTER COLUMN public_url DROP NOT NULL;
+ALTER TABLE public.product_media ADD COLUMN moderation_status text NOT NULL DEFAULT 'pending'
+ CHECK (moderation_status IN ('uploading','pending','approved','rejected','removed'));
+ALTER TABLE public.product_media ADD COLUMN is_primary boolean NOT NULL DEFAULT false;
+ALTER TABLE public.product_media ADD COLUMN uploaded_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL;
+ALTER TABLE public.product_media ADD CONSTRAINT market_media_variant_product
+ FOREIGN KEY(variant_id,product_id) REFERENCES public.product_variants(id,product_id) NOT VALID;
+CREATE UNIQUE INDEX market_media_primary ON public.product_media(product_id,COALESCE(variant_id,'00000000-0000-0000-0000-000000000000'))
+ WHERE is_primary AND moderation_status IN ('pending','approved');
+CREATE INDEX market_media_cleanup ON public.product_media(created_at) WHERE moderation_status IN ('uploading','removed','rejected');
+
+CREATE TABLE public.vendor_skus (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vendor_id uuid NOT NULL REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ variant_id uuid NOT NULL REFERENCES public.product_variants(id) ON DELETE RESTRICT,
+ code text NOT NULL CHECK (length(btrim(code)) BETWEEN 1 AND 80), created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(vendor_id,code), UNIQUE(id,vendor_id,variant_id), UNIQUE(id,vendor_id)
+);
+ALTER TABLE public.vendor_offers ADD COLUMN sku_id uuid,
+ ADD COLUMN sell_unit text NOT NULL DEFAULT 'piece' REFERENCES public.measurement_units(code),
+ ADD COLUMN quantity_step numeric NOT NULL DEFAULT 1 CHECK (quantity_step>0 AND scale(quantity_step)<=6),
+ ADD COLUMN inventory_per_unit numeric NOT NULL DEFAULT 1 CHECK (inventory_per_unit>0 AND scale(inventory_per_unit)<=12),
+ ADD COLUMN pack_size numeric NOT NULL DEFAULT 1 CHECK (pack_size>0 AND scale(pack_size)<=6),
+ ADD COLUMN fulfillment_method text NOT NULL DEFAULT 'shipping' CHECK (fulfillment_method IN ('shipping','pickup','both')),
+ ADD COLUMN return_terms text, ADD COLUMN warranty_terms text,
+ ADD COLUMN mrp_minor bigint CHECK (mrp_minor IS NULL OR mrp_minor>=unit_price_minor),
+ ADD COLUMN mrp_verified_at timestamptz,
+ ADD COLUMN mrp_verified_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+ ADD COLUMN moderation_status text NOT NULL DEFAULT 'eligible' CHECK (moderation_status IN ('eligible','suspended'));
+ALTER TABLE public.vendor_offers ALTER COLUMN min_order_qty DROP DEFAULT;
+ALTER TABLE public.vendor_offers ALTER COLUMN min_order_qty TYPE numeric;
+ALTER TABLE public.vendor_offers ALTER COLUMN min_order_qty SET DEFAULT 1;
+ALTER TABLE public.vendor_offers ALTER COLUMN max_order_qty TYPE numeric;
+ALTER TABLE public.vendor_offers DROP CONSTRAINT vendor_offers_min_order_qty_check;
+ALTER TABLE public.vendor_offers ADD CHECK (min_order_qty>0 AND scale(min_order_qty)<=6
+ AND (max_order_qty IS NULL OR (scale(max_order_qty)<=6 AND mod(max_order_qty-min_order_qty,quantity_step)=0)));
+-- Duplicate legacy codes on different variants are ambiguous. Preserve the original on the first variant.
+WITH legacy AS (
+ SELECT *,dense_rank() OVER (PARTITION BY vendor_id,seller_sku ORDER BY variant_id) AS occurrence FROM public.vendor_offers
+)
+UPDATE public.vendor_offers o SET seller_sku=left(l.seller_sku,41)||'-'||l.variant_id::text
+ FROM legacy l WHERE o.id=l.id AND (l.occurrence>1 OR length(btrim(l.seller_sku)) NOT BETWEEN 1 AND 80);
+INSERT INTO public.vendor_skus(vendor_id,variant_id,code)
+ SELECT DISTINCT vendor_id,variant_id,seller_sku FROM public.vendor_offers;
+UPDATE public.vendor_offers o SET sku_id=s.id FROM public.vendor_skus s
+ WHERE s.vendor_id=o.vendor_id AND s.code=o.seller_sku;
+ALTER TABLE public.vendor_offers ADD FOREIGN KEY(sku_id,vendor_id,variant_id)
+ REFERENCES public.vendor_skus(id,vendor_id,variant_id);
+ALTER TABLE public.vendor_offers ALTER COLUMN sku_id SET NOT NULL;
+CREATE FUNCTION public.market_offer_sku() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.sku_id IS NULL THEN
+   INSERT INTO public.vendor_skus(vendor_id,variant_id,code) VALUES(NEW.vendor_id,NEW.variant_id,NEW.seller_sku)
+    ON CONFLICT(vendor_id,code) DO NOTHING;
+   SELECT id INTO NEW.sku_id FROM public.vendor_skus WHERE vendor_id=NEW.vendor_id AND code=NEW.seller_sku;
+ ELSE
+   SELECT code INTO NEW.seller_sku FROM public.vendor_skus WHERE id=NEW.sku_id;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_market_offer_sku BEFORE INSERT OR UPDATE OF sku_id,seller_sku ON public.vendor_offers
+ FOR EACH ROW EXECUTE FUNCTION public.market_offer_sku();
+CREATE INDEX market_offers_sku ON public.vendor_offers(sku_id);
+ALTER TABLE public.price_tiers ALTER COLUMN min_qty TYPE numeric;
+ALTER TABLE public.price_tiers DROP CONSTRAINT price_tiers_min_qty_check;
+ALTER TABLE public.price_tiers ADD CHECK (min_qty>0 AND scale(min_qty)<=6);
+
+CREATE TABLE public.inventory_locations (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vendor_id uuid NOT NULL REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ name text NOT NULL, kind text NOT NULL CHECK (kind IN ('warehouse','store')),
+ is_active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(), UNIQUE(vendor_id,name), UNIQUE(id,vendor_id)
+);
+CREATE TRIGGER trg_inventory_locations_updated BEFORE UPDATE ON public.inventory_locations FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+ALTER TABLE public.inventories ADD COLUMN vendor_id uuid, ADD COLUMN sku_id uuid, ADD COLUMN location_id uuid,
+ ADD COLUMN damaged_qty numeric NOT NULL DEFAULT 0,
+ ADD COLUMN safety_qty numeric NOT NULL DEFAULT 0, ADD COLUMN version bigint NOT NULL DEFAULT 0;
+ALTER TABLE public.inventories ALTER COLUMN available_qty TYPE numeric;
+ALTER TABLE public.inventories ALTER COLUMN reserved_qty TYPE numeric;
+ALTER TABLE public.inventories ALTER COLUMN low_stock_threshold TYPE numeric;
+ALTER TABLE public.inventories ALTER COLUMN offer_id DROP NOT NULL;
+ALTER TABLE public.inventories ADD CHECK (damaged_qty>=0 AND safety_qty>=0
+ AND available_qty>=reserved_qty+damaged_qty);
+ALTER TABLE public.inventories ADD COLUMN sellable_qty numeric
+ GENERATED ALWAYS AS (GREATEST(0,available_qty-reserved_qty-damaged_qty-safety_qty)) STORED;
+ALTER TABLE public.inventories ADD FOREIGN KEY(sku_id,vendor_id) REFERENCES public.vendor_skus(id,vendor_id);
+ALTER TABLE public.inventories ADD FOREIGN KEY(location_id,vendor_id) REFERENCES public.inventory_locations(id,vendor_id);
+-- Each old offer had an independent balance. Retain independent balances in named migration locations.
+INSERT INTO public.inventory_locations(vendor_id,name,kind)
+ SELECT o.vendor_id,'Legacy stock '||o.id,'warehouse' FROM public.inventories i JOIN public.vendor_offers o ON o.id=i.offer_id;
+UPDATE public.inventories i SET vendor_id=o.vendor_id,sku_id=o.sku_id,location_id=l.id
+ FROM public.vendor_offers o JOIN public.inventory_locations l ON l.vendor_id=o.vendor_id AND l.name='Legacy stock '||o.id
+ WHERE i.offer_id=o.id;
+ALTER TABLE public.inventories ALTER COLUMN vendor_id SET NOT NULL, ALTER COLUMN sku_id SET NOT NULL,
+ ALTER COLUMN location_id SET NOT NULL, ADD UNIQUE(sku_id,location_id);
+CREATE INDEX market_inventory_vendor ON public.inventories(vendor_id,location_id,id);
+CREATE FUNCTION public.market_legacy_inventory() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.offer_id IS NOT NULL AND NEW.sku_id IS NULL THEN
+   SELECT vendor_id,sku_id INTO NEW.vendor_id,NEW.sku_id FROM public.vendor_offers WHERE id=NEW.offer_id;
+   INSERT INTO public.inventory_locations(vendor_id,name,kind)
+    VALUES (NEW.vendor_id,'Legacy stock '||NEW.offer_id,'warehouse')
+    ON CONFLICT (vendor_id,name) DO NOTHING;
+   SELECT id INTO NEW.location_id FROM public.inventory_locations WHERE vendor_id=NEW.vendor_id AND name='Legacy stock '||NEW.offer_id;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_market_legacy_inventory BEFORE INSERT ON public.inventories
+ FOR EACH ROW EXECUTE FUNCTION public.market_legacy_inventory();
+
+ALTER TABLE public.inventory_movements ALTER COLUMN delta_qty TYPE numeric;
+ALTER TABLE public.inventory_movements DROP CONSTRAINT inventory_movements_movement_type_check;
+ALTER TABLE public.inventory_movements ADD CHECK (movement_type IN ('restock','adjustment','reserve','release',
+ 'commit_sale','return_restock','initial','received','damaged','recovered','transfer_in','transfer_out','correction','threshold'));
+ALTER TABLE public.inventory_movements ADD COLUMN balance_after jsonb;
+ALTER TABLE public.inventory_reservations ALTER COLUMN quantity TYPE numeric;
+CREATE TABLE public.stock_adjustments (
+ vendor_id uuid NOT NULL REFERENCES public.vendors(id) ON DELETE RESTRICT, idempotency_key uuid NOT NULL,
+ fingerprint jsonb NOT NULL, result jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(vendor_id,idempotency_key)
+);
+
+ALTER TABLE public.local_stores ADD COLUMN photo_urls text[] NOT NULL DEFAULT '{}';
+CREATE TABLE public.store_inventory_locations (
+ store_id uuid NOT NULL REFERENCES public.local_stores(id) ON DELETE CASCADE,
+ location_id uuid NOT NULL UNIQUE REFERENCES public.inventory_locations(id) ON DELETE RESTRICT,
+ PRIMARY KEY(store_id,location_id)
+);
+CREATE TABLE public.recently_viewed_products (
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ product_id uuid NOT NULL REFERENCES public.products(id) ON DELETE CASCADE,
+ viewed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(user_id,product_id)
+);
+CREATE INDEX market_recent_cursor ON public.recently_viewed_products(user_id,viewed_at DESC,product_id DESC);
+
+CREATE TABLE public.product_collections (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), slug text NOT NULL UNIQUE, title text NOT NULL,
+ description text, vendor_id uuid REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ active boolean NOT NULL DEFAULT false, featured boolean NOT NULL DEFAULT false,
+ sort_order integer NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER trg_market_collections_updated BEFORE UPDATE ON public.product_collections FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+CREATE TABLE public.collection_items (
+ collection_id uuid NOT NULL REFERENCES public.product_collections(id) ON DELETE CASCADE,
+ product_id uuid NOT NULL REFERENCES public.products(id) ON DELETE RESTRICT,
+ sort_order integer NOT NULL DEFAULT 0, PRIMARY KEY(collection_id,product_id)
+);
+CREATE TABLE public.homepage_sections (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), title text NOT NULL,
+ collection_id uuid NOT NULL UNIQUE REFERENCES public.product_collections(id) ON DELETE CASCADE,
+ sort_order integer NOT NULL DEFAULT 0, active boolean NOT NULL DEFAULT false
+);
+CREATE TABLE public.search_synonyms (
+ term text PRIMARY KEY CHECK (term=lower(btrim(term)) AND term<>''),
+ replacement text NOT NULL CHECK (btrim(replacement)<>''),
+ language text NOT NULL DEFAULT 'und' CHECK (language='und')
+);
+CREATE TABLE public.search_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), query text NOT NULL,
+ result_count integer NOT NULL CHECK (result_count>=0), filters jsonb NOT NULL,
+ selected_product_id uuid REFERENCES public.products(id) ON DELETE SET NULL,
+ created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX market_search_event_expiry ON public.search_events(created_at);
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('marketplace.manage','marketplace','Manage canonical catalog and public marketplace'),
+ ('marketplace.inventory','marketplace','View and adjust assigned vendor inventory'),
+ ('marketplace.offers','marketplace','Manage offers for the assigned vendor'),
+ ('marketplace.catalog','marketplace','Prepare proposals for the assigned vendor')
+ ON CONFLICT (code) DO NOTHING;
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM public.roles r JOIN public.permissions p ON p.code='marketplace.manage'
+ WHERE r.code IN ('marketplace_ops','admin','super_admin') ON CONFLICT DO NOTHING;
+INSERT INTO public.organization_permissions(member_role,permission_code)
+ SELECT role,permission FROM (VALUES ('manager')) roles(role)
+ CROSS JOIN (VALUES ('marketplace.inventory'),('marketplace.offers'),('marketplace.catalog')) permissions(permission)
+ ON CONFLICT DO NOTHING;
+
+INSERT INTO storage.buckets(id,name,public,file_size_limit,allowed_mime_types)
+ VALUES ('catalog-private','catalog-private',false,5242880,ARRAY['image/jpeg','image/png','image/webp'])
+ ON CONFLICT (id) DO UPDATE SET public=false,file_size_limit=EXCLUDED.file_size_limit,allowed_mime_types=EXCLUDED.allowed_mime_types;
+CREATE POLICY tp_catalog_api_only ON storage.objects AS RESTRICTIVE FOR ALL TO anon,authenticated
+ USING (bucket_id <> 'catalog-private') WITH CHECK (bucket_id <> 'catalog-private');
+
+-- Public catalog access is mediated by the API and its explicit projections.
+REVOKE ALL ON public.categories,public.brands,public.products,public.product_variants,public.product_attributes,
+ public.product_attribute_values,public.product_media,public.vendors,public.vendor_offers,public.price_tiers,
+ public.inventories,public.inventory_movements,public.inventory_reservations,public.wishlists,public.wishlist_items,
+ public.local_stores,public.store_operating_hours,public.banners FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.reserve_inventory_stock(uuid,uuid,integer,integer),
+ public.release_expired_inventory_reservations() FROM PUBLIC,anon,authenticated;
+DO $$
+DECLARE name text;
+BEGIN
+ FOREACH name IN ARRAY ARRAY['product_revisions','catalog_review_history','category_attributes','attribute_options',
+   'measurement_units','variant_attribute_values','vendor_skus','inventory_locations','stock_adjustments',
+   'store_inventory_locations','recently_viewed_products','product_collections','collection_items','homepage_sections',
+   'search_synonyms','search_events']
+ LOOP
+   EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',name);
+   EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC,anon,authenticated',name);
+ END LOOP;
+END $$;
+REVOKE ALL ON public.market_categories FROM PUBLIC,anon,authenticated;
+
+-- Preserve the legacy read-only RLS projection used by existing Supabase consumers.
+GRANT SELECT(id,category_id,brand_id,slug,title,moderation_status,deleted_at) ON public.products TO anon,authenticated;
+GRANT SELECT(id,product_id,title,is_active) ON public.product_variants TO anon,authenticated;
+DROP POLICY products_public_read ON public.products;
+CREATE POLICY products_public_read ON public.products FOR SELECT USING (
+ moderation_status IN ('approved','published') AND deleted_at IS NULL AND EXISTS (
+   SELECT 1 FROM public.market_categories c WHERE c.id=products.category_id
+ ));
+-- The security definer returns eligibility only, keeping hierarchy records private.
+CREATE FUNCTION public.market_category_is_public(p_id uuid) RETURNS boolean
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.market_categories WHERE id=p_id)
+$$;
+REVOKE ALL ON FUNCTION public.market_category_is_public(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.market_category_is_public(uuid) TO anon,authenticated;
+ALTER POLICY products_public_read ON public.products USING (
+ moderation_status IN ('approved','published') AND deleted_at IS NULL AND public.market_category_is_public(category_id)
+);
+
+INSERT INTO public.categories(slug,name,sort_order,is_featured) VALUES
+ ('sewing-machines','Sewing machines',10,true),('machine-accessories','Sewing accessories',20,true),
+ ('tailoring-materials','Tailoring materials',30,true),('embroidery-decoration','Embroidery and decoration',40,true),
+ ('tailoring-equipment','Tools and equipment',50,true),('craft-supplies','Craft supplies',60,true)
+ ON CONFLICT(slug) DO NOTHING;
+INSERT INTO public.categories(parent_id,slug,name,sort_order)
+SELECT p.id,d.slug,d.title,d.position FROM (VALUES
+ ('sewing-machines','domestic-machines','Domestic sewing machines',1),('sewing-machines','industrial-machines','Industrial sewing machines',2),
+ ('sewing-machines','overlock-machines','Overlock machines',3),('sewing-machines','embroidery-machines','Embroidery machines',4),
+ ('sewing-machines','computerized-machines','Computerized machines',5),('sewing-machines','portable-machines','Portable machines',6),
+ ('sewing-machines','specialized-machines','Specialized garment machines',7),
+ ('machine-accessories','needles','Needles',1),('machine-accessories','bobbins','Bobbins',2),('machine-accessories','presser-feet','Presser feet',3),
+ ('machine-accessories','machine-belts','Machine belts',4),('machine-accessories','motors','Motors',5),
+ ('machine-accessories','attachments','Attachments',6),('machine-accessories','spare-parts','Spare parts',7),
+ ('tailoring-materials','threads','Threads',1),('tailoring-materials','fabrics','Fabrics',2),
+ ('tailoring-materials','linings','Linings',3),('tailoring-materials','interfacing','Interfacing',4),
+ ('tailoring-materials','elastic','Elastic',5),('tailoring-materials','zippers','Zippers',6),('tailoring-materials','buttons','Buttons',7),
+ ('tailoring-materials','hooks','Hooks',8),('tailoring-materials','lace','Lace',9),('tailoring-materials','ribbons','Ribbons',10),('tailoring-materials','trims','Trims',11),
+ ('embroidery-decoration','stones-kundans','Stones and kundans',1),('embroidery-decoration','beads','Beads',2),
+ ('embroidery-decoration','embroidery-stones','Stones',7),('embroidery-decoration','kundans','Kundans',8),
+ ('embroidery-decoration','sequins','Sequins',3),('embroidery-decoration','embroidery-threads','Embroidery threads',4),
+ ('embroidery-decoration','embroidery-frames','Embroidery frames',5),('embroidery-decoration','embroidery-materials','Decorative materials',6),
+ ('tailoring-equipment','scissors','Tailoring scissors',1),('tailoring-equipment','rotary-cutters','Rotary cutters',2),
+ ('tailoring-equipment','measurement-equipment','Measuring tapes',3),('tailoring-equipment','rulers','Rulers',4),
+ ('tailoring-equipment','pattern-tools','Pattern-making tools',5),('tailoring-equipment','cutting-mats','Cutting mats',6),
+ ('tailoring-equipment','marking-tools','Marking tools',7),('tailoring-equipment','irons','Irons',8),
+ ('tailoring-equipment','sewing-tables','Sewing machine tables',9),('tailoring-equipment','oils-sprays','Machine oils and sprays',10),
+ ('craft-supplies','diy-sewing-kits','DIY sewing kits',1),('craft-supplies','craft-accessories','Craft accessories',2),
+ ('craft-supplies','quilting-materials','Quilting materials',3),('craft-supplies','fabric-decoration','Fabric decoration supplies',4),
+ ('craft-supplies','training-materials','Training materials',5)
+) d(parent,slug,title,position) JOIN public.categories p ON p.slug=d.parent
+ON CONFLICT(slug) DO UPDATE SET parent_id=EXCLUDED.parent_id;
+INSERT INTO public.product_attributes(code,name,data_type) VALUES
+ ('color','Color','text'),('size','Size','text'),('material','Material','text'),('fabric_type','Fabric type','text'),
+ ('fabric_width','Fabric width (cm)','number'),('thread_thickness','Thread thickness','text'),('thread_length','Thread length (m)','number'),
+ ('needle_size','Needle size','text'),('machine_brand','Compatible brand','text'),('machine_model','Compatible model','text'),
+ ('voltage','Voltage (V)','number'),('motor_power','Motor power (W)','number'),('package_quantity','Items per package','number'),
+ ('weight','Weight (g)','number'),('dimensions','Dimensions','text') ON CONFLICT(code) DO NOTHING;
+INSERT INTO public.category_attributes(category_id,attribute_id,variant)
+SELECT c.id,a.id,d.variant FROM (VALUES
+ ('fabrics','color',true),('fabrics','material',true),('fabrics','fabric_width',true),('fabrics','fabric_type',false),
+ ('threads','color',true),('threads','thread_thickness',true),('threads','thread_length',true),
+ ('embroidery-threads','color',true),('embroidery-threads','thread_length',true),('needles','needle_size',true),
+ ('machine-accessories','machine_brand',false),('machine-accessories','machine_model',false),
+ ('machine-accessories','package_quantity',false),('sewing-machines','voltage',false),('sewing-machines','motor_power',false),
+ ('sewing-machines','weight',false),('sewing-machines','dimensions',false)
+) d(slug,code,variant) JOIN public.categories c USING(slug) JOIN public.product_attributes a USING(code)
+ON CONFLICT DO NOTHING;
+
+INSERT INTO public.search_synonyms(term,replacement) VALUES
+ ('silai machine','sewing machine'),('stitching machine','sewing machine'),('blouse lining','lining'),
+ ('aari work','aari embroidery'),('overlocker','overlock') ON CONFLICT DO NOTHING;
+-- <<< END MIGRATION: 0012_marketplace_catalog.sql
+
+-- >>> BEGIN MIGRATION: 0013_marketplace_operations.sql
+-- An approved Phase 02 seller organization is the authority for seller provisioning.
+ALTER TABLE public.vendors ALTER COLUMN dispatch_pin_code DROP NOT NULL, ALTER COLUMN dispatch_state DROP NOT NULL;
+INSERT INTO public.vendors(organization_id,display_name,verification_status,is_active)
+ SELECT o.id,o.trade_name,'approved',true FROM public.organizations o
+ WHERE o.is_active AND o.verification_status='approved' AND EXISTS (
+   SELECT 1 FROM public.verification_requests a WHERE a.organization_id=o.id
+   AND a.partner_type IN ('vendor','local_store') AND a.status='approved')
+ ON CONFLICT(organization_id) DO NOTHING;
+
+CREATE FUNCTION public.market_vendor(p_actor uuid,p_org uuid,p_permission text)
+RETURNS uuid LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid;
+BEGIN
+ IF p_org IS NULL OR NOT public.identity_org_permission(p_actor,p_org,p_permission) THEN RAISE insufficient_privilege; END IF;
+ -- Lock approvals while a commercial mutation is in flight. Workspace membership comes from identity.
+ SELECT v.id INTO seller FROM public.vendors v JOIN public.organizations o ON o.id=v.organization_id
+ WHERE o.id=p_org AND o.is_active AND o.verification_status='approved'
+ AND v.is_active AND v.verification_status='approved' FOR SHARE OF v,o;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ RETURN seller;
+END $$;
+
+CREATE FUNCTION public.market_on_partner_decision() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.organization_id IS NULL OR NEW.partner_type NOT IN ('vendor','local_store') THEN RETURN NULL; END IF;
+ IF NEW.status='approved' THEN
+   INSERT INTO public.vendors(organization_id,display_name,dispatch_pin_code,dispatch_state,verification_status,is_active)
+   SELECT id,trade_name,
+      CASE WHEN submitted_address->>'pin_code' ~ '^[1-9][0-9]{5}$' THEN submitted_address->>'pin_code' END,
+      NULLIF(submitted_address->>'state',''),'approved',true
+   FROM (SELECT id,trade_name,business_address AS submitted_address FROM public.organizations WHERE id=NEW.organization_id) o
+   ON CONFLICT(organization_id) DO UPDATE SET verification_status='approved',is_active=true;
+ ELSIF NEW.status IN ('suspended','reverification_required') THEN
+   UPDATE public.vendors SET verification_status=NEW.status,is_active=false WHERE organization_id=NEW.organization_id;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER trg_market_partner_decision AFTER UPDATE OF status ON public.verification_requests
+ FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status) EXECUTE FUNCTION public.market_on_partner_decision();
+
+CREATE FUNCTION public.market_category_attributes(p_category uuid)
+RETURNS TABLE(id uuid,code text,name text,data_type text,is_filterable boolean,is_searchable boolean,required boolean,variant boolean,options jsonb)
+ LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT DISTINCT ON (a.id) a.id,a.code,a.name,a.data_type,a.is_filterable,a.is_searchable,ca.required,ca.variant,
+   COALESCE((SELECT jsonb_agg(jsonb_build_object('value',o.value,'label',o.label) ORDER BY o.label) FROM public.attribute_options o WHERE o.attribute_id=a.id),'[]')
+ FROM public.market_categories c CROSS JOIN LATERAL unnest(c.path_ids) WITH ORDINALITY path(category_id,depth)
+ JOIN public.category_attributes ca ON ca.category_id=path.category_id
+ JOIN public.product_attributes a ON a.id=ca.attribute_id WHERE c.id=p_category
+ ORDER BY a.id,path.depth DESC
+$$;
+
+CREATE FUNCTION public.market_valid_attribute(p_type text,p_attribute uuid,p_value text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT length(btrim(p_value)) BETWEEN 1 AND 120 AND CASE p_type
+ WHEN 'number' THEN p_value ~ '^-?[0-9]{1,12}(\.[0-9]{1,6})?$'
+ WHEN 'boolean' THEN p_value IN ('true','false')
+ WHEN 'enum' THEN EXISTS (SELECT 1 FROM public.attribute_options WHERE attribute_id=p_attribute AND value=p_value)
+ ELSE true END
+$$;
+
+CREATE FUNCTION public.market_save_product(p_actor uuid,p_org uuid,p_id uuid,p_payload jsonb,p_revision integer,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; product public.products; cat public.categories; variant jsonb; v_id uuid; kept uuid[]:='{}'; variant_unit text;
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ ELSE
+   seller:=public.market_vendor(p_actor,p_org,'marketplace.catalog');
+ END IF;
+ SELECT c.* INTO cat FROM public.categories c JOIN public.market_categories mc ON mc.id=c.id WHERE c.id=(p_payload->>'categoryId')::uuid;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Select an active category' USING ERRCODE='22023'; END IF;
+ IF p_payload->>'brandId' IS NOT NULL AND NOT EXISTS
+   (SELECT 1 FROM public.brands WHERE id=(p_payload->>'brandId')::uuid AND is_active)
+ THEN RAISE EXCEPTION 'Select an active brand' USING ERRCODE='22023'; END IF;
+
+ SELECT * INTO product FROM public.products WHERE id=p_id FOR UPDATE;
+ IF FOUND THEN
+   IF seller IS NOT NULL AND product.proposed_by_vendor_id IS DISTINCT FROM seller THEN RAISE insufficient_privilege; END IF;
+   IF p_revision IS NULL OR product.revision<>p_revision THEN
+     RAISE EXCEPTION 'The draft changed. Reload it before saving' USING ERRCODE='TP409';
+   END IF;
+   IF (seller IS NOT NULL AND (product.published_at IS NOT NULL OR product.moderation_status NOT IN ('draft','changes_requested','rejected')))
+      OR product.moderation_status NOT IN ('draft','changes_requested','rejected','unpublished') THEN
+     RAISE EXCEPTION 'This product cannot be edited in its current state' USING ERRCODE='TP409';
+   END IF;
+ ELSIF p_revision IS NOT NULL THEN
+   RETURN NULL;
+ ELSE
+   INSERT INTO public.products(id,category_id,title,slug,description,proposed_by_vendor_id)
+   VALUES(p_id,cat.id,p_payload->>'title',p_payload->>'slug',p_payload->>'description',seller)
+   ON CONFLICT(id) DO NOTHING RETURNING * INTO product;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Draft already exists. Reload it before saving' USING ERRCODE='TP409'; END IF;
+ END IF;
+
+ IF EXISTS (
+   SELECT 1 FROM jsonb_each(p_payload->'attributes') pair
+   LEFT JOIN public.market_category_attributes(cat.id) a ON a.code=pair.key AND NOT a.variant
+   WHERE a.id IS NULL OR jsonb_typeof(pair.value)<>'array' OR jsonb_array_length(pair.value)=0
+     OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(pair.value) val WHERE NOT public.market_valid_attribute(a.data_type,a.id,val))
+ ) THEN RAISE EXCEPTION 'Product attributes must match the selected category' USING ERRCODE='22023'; END IF;
+
+ DELETE FROM public.product_attribute_values WHERE product_id=p_id;
+ INSERT INTO public.product_attribute_values(product_id,attribute_id,value_text)
+ SELECT p_id,a.id,btrim(val) FROM jsonb_each(p_payload->'attributes') pair
+ JOIN public.market_category_attributes(cat.id) a ON a.code=pair.key
+ CROSS JOIN LATERAL jsonb_array_elements_text(pair.value) val ON CONFLICT DO NOTHING;
+
+ -- Original variant IDs and stock units are retained once any seller SKU refers to them.
+ UPDATE public.product_variants SET is_active=false WHERE product_id=p_id AND is_active;
+ FOR variant IN SELECT value FROM jsonb_array_elements(p_payload->'variants') LOOP
+   IF EXISTS (
+     SELECT 1 FROM jsonb_each_text(variant->'attributes') pair
+     LEFT JOIN public.market_category_attributes(cat.id) a ON a.code=pair.key AND a.variant
+     WHERE a.id IS NULL OR NOT public.market_valid_attribute(a.data_type,a.id,pair.value)
+   ) THEN RAISE EXCEPTION 'Variant attributes must match the selected category' USING ERRCODE='22023'; END IF;
+   v_id:=COALESCE((variant->>'id')::uuid,gen_random_uuid());
+   variant_unit:=variant->>'inventoryUnit';
+   IF v_id=ANY(kept) OR EXISTS (
+     SELECT 1 FROM public.product_variants v WHERE v.id=v_id AND
+     (v.product_id<>p_id OR ((v.inventory_unit<>variant_unit OR (v.combination IS NOT NULL AND v.combination<>variant->'attributes'))
+       AND EXISTS (SELECT 1 FROM public.vendor_skus sku WHERE sku.variant_id=v.id)))
+   ) THEN RAISE EXCEPTION 'A stocked variant keeps its identity, attributes and inventory unit' USING ERRCODE='TP409'; END IF;
+
+   INSERT INTO public.product_variants(id,product_id,sku,title,mrp_minor,inventory_unit,specifications,combination,is_active)
+   VALUES(v_id,p_id,v_id::text,variant->>'title',COALESCE((variant->>'mrpMinor')::bigint,0),
+          variant_unit,variant->'specifications',variant->'attributes',true)
+   ON CONFLICT(id) DO UPDATE SET title=EXCLUDED.title,mrp_minor=EXCLUDED.mrp_minor,inventory_unit=EXCLUDED.inventory_unit,
+     specifications=EXCLUDED.specifications,combination=EXCLUDED.combination,is_active=true;
+   DELETE FROM public.variant_attribute_values WHERE variant_id=v_id;
+   INSERT INTO public.variant_attribute_values(variant_id,attribute_id,value_text)
+    SELECT v_id,a.id,pair.value FROM jsonb_each_text(variant->'attributes') pair
+    JOIN public.market_category_attributes(cat.id) a ON a.code=pair.key;
+   kept:=array_append(kept,v_id);
+ END LOOP;
+
+ UPDATE public.products SET category_id=cat.id,brand_id=(p_payload->>'brandId')::uuid,slug=p_payload->>'slug',
+  title=p_payload->>'title',subtitle=p_payload->>'subtitle',description=p_payload->>'description',
+  manufacturer=p_payload->>'manufacturer',model_number=p_payload->>'modelNumber',country_of_origin=p_payload->>'countryOfOrigin',
+  warranty=p_payload->>'warranty',care_instructions=p_payload->>'careInstructions',compatibility=p_payload->>'compatibility',
+  condition=COALESCE(p_payload->>'condition','new'),specifications=p_payload->'specifications',
+  hsn_code=COALESCE(p_payload->>'hsnCode',cat.hsn_code),gst_rate_bps=COALESCE((p_payload->>'gstRateBps')::integer,cat.gst_rate_bps),
+  revision=CASE WHEN p_revision IS NULL THEN 1 ELSE product.revision+1 END,
+  moderation_status=CASE WHEN moderation_status='rejected' THEN 'draft' ELSE moderation_status END
+ WHERE id=p_id RETURNING * INTO product;
+ INSERT INTO public.product_revisions(product_id,revision,snapshot,actor_id)
+ VALUES(p_id,product.revision,(p_payload-'variants')||jsonb_build_object('variants',
+   (SELECT COALESCE(jsonb_agg(value||jsonb_build_object('id',kept[seq]) ORDER BY seq),'[]')
+    FROM jsonb_array_elements(p_payload->'variants') WITH ORDINALITY entries(value,seq))),p_actor);
+ PERFORM public.identity_audit(p_actor,'marketplace.product.saved','product',p_id,p_request,jsonb_build_object('revision',product.revision));
+ RETURN jsonb_build_object('id',p_id,'revision',product.revision,'variantIds',to_jsonb(kept));
+END $$;
+
+CREATE FUNCTION public.market_review(p_actor uuid,p_org uuid,p_id uuid,p_action text,p_reason text,p_revision integer,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE product public.products; next_status text; seller uuid;
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ ELSIF p_action='submit' THEN
+   seller:=public.market_vendor(p_actor,p_org,'marketplace.catalog');
+ ELSE RAISE insufficient_privilege;
+ END IF;
+ SELECT * INTO product FROM public.products WHERE id=p_id AND deleted_at IS NULL
+ AND (seller IS NULL OR proposed_by_vendor_id=seller) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF product.revision<>p_revision THEN RAISE EXCEPTION 'The product revision changed' USING ERRCODE='TP409'; END IF;
+ next_status:=CASE
+   WHEN p_action='submit' AND product.moderation_status IN ('draft','changes_requested','unpublished') THEN 'submitted'
+   WHEN p_action='start-review' AND product.moderation_status IN ('pending','submitted') THEN 'under_review'
+   WHEN p_action='approve' AND product.moderation_status='under_review' THEN 'published'
+   WHEN p_action='request-changes' AND product.moderation_status='under_review' THEN 'changes_requested'
+   WHEN p_action='reject' AND product.moderation_status='under_review' THEN 'rejected'
+   WHEN p_action='unpublish' AND product.moderation_status IN ('published','approved') THEN 'unpublished'
+   WHEN p_action='archive' AND product.moderation_status IN ('unpublished','rejected','draft') THEN 'archived'
+ END;
+ IF next_status IS NULL THEN RAISE EXCEPTION 'Catalog state has changed' USING ERRCODE='TP409'; END IF;
+ IF seller IS NULL AND p_action IN ('reject','request-changes','unpublish','archive') AND NULLIF(btrim(p_reason),'') IS NULL
+ THEN RAISE EXCEPTION 'Explain your moderation decision' USING ERRCODE='22023'; END IF;
+
+ IF next_status IN ('submitted','published') THEN
+   IF NOT EXISTS(SELECT 1 FROM public.market_categories WHERE id=product.category_id)
+    OR (product.brand_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.brands WHERE id=product.brand_id AND is_active))
+    OR NOT EXISTS(SELECT 1 FROM public.product_variants WHERE product_id=p_id AND is_active)
+    OR EXISTS(SELECT 1 FROM public.product_media WHERE product_id=p_id AND moderation_status='uploading')
+    OR EXISTS(SELECT 1 FROM public.market_category_attributes(product.category_id) a WHERE a.required AND
+      (CASE WHEN a.variant THEN EXISTS (
+        SELECT 1 FROM public.product_variants v WHERE v.product_id=p_id AND v.is_active AND NOT EXISTS
+          (SELECT 1 FROM public.variant_attribute_values av WHERE av.variant_id=v.id AND av.attribute_id=a.id
+           AND public.market_valid_attribute(a.data_type,a.id,av.value_text))
+      ) ELSE NOT EXISTS(SELECT 1 FROM public.product_attribute_values av WHERE av.product_id=p_id AND av.attribute_id=a.id
+           AND public.market_valid_attribute(a.data_type,a.id,av.value_text)) END))
+   THEN RAISE EXCEPTION 'Complete required attributes, active variants and uploads before submission or publication' USING ERRCODE='TP409'; END IF;
+ END IF;
+ IF next_status='published' THEN
+   PERFORM pg_advisory_xact_lock(21083004);
+   IF EXISTS (SELECT 1 FROM public.products p WHERE p.id<>p_id AND p.moderation_status IN ('published','approved')
+    AND p.deleted_at IS NULL AND p.brand_id IS NOT DISTINCT FROM product.brand_id AND
+    ((p.model_number IS NOT NULL AND NULLIF(lower(btrim(p.model_number)),'')=NULLIF(lower(btrim(product.model_number)),''))
+      OR (p.category_id=product.category_id AND lower(btrim(p.title))=lower(btrim(product.title)))))
+   THEN RAISE EXCEPTION 'An equivalent published product already exists. Match the seller offer to that product' USING ERRCODE='TP409'; END IF;
+   IF EXISTS (SELECT 1 FROM public.product_media WHERE product_id=p_id AND moderation_status='pending')
+   THEN RAISE EXCEPTION 'Review the pending media before publishing' USING ERRCODE='TP409'; END IF;
+ END IF;
+
+ INSERT INTO public.product_revisions(product_id,revision,snapshot,actor_id)
+ VALUES(p_id,product.revision,to_jsonb(product)-'search_vector',p_actor) ON CONFLICT DO NOTHING;
+ INSERT INTO public.catalog_review_history(product_id,revision,previous_status,next_status,actor_id,reason)
+ VALUES(p_id,product.revision,product.moderation_status,next_status,p_actor,p_reason);
+ UPDATE public.products SET moderation_status=next_status,published_at=CASE WHEN next_status='published'
+    THEN COALESCE(published_at,now()) ELSE published_at END WHERE id=p_id;
+ PERFORM public.identity_audit(p_actor,'marketplace.product.'||next_status,'product',p_id,p_request,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',p_id,'status',next_status,'revision',product.revision);
+END $$;
+
+CREATE VIEW public.market_products AS
+ SELECT p.*,c.name AS category_name,c.slug AS category_slug,c.path_ids,c.path_slugs,b.name AS brand,b.slug AS brand_slug
+ FROM public.products p JOIN public.market_categories c ON c.id=p.category_id
+ LEFT JOIN public.brands b ON b.id=p.brand_id
+ WHERE p.moderation_status IN ('published','approved') AND p.deleted_at IS NULL AND (b.id IS NULL OR b.is_active);
+
+CREATE FUNCTION public.market_offer(p_actor uuid,p_org uuid,p_offer uuid,p_payload jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; existing public.vendor_offers; v_variant public.product_variants; v_sku uuid;
+ min_q numeric; max_q numeric; step_q numeric; factor numeric; packing numeric; stock_unit public.measurement_units;
+ sales_unit public.measurement_units; base_price bigint; printed_mrp bigint; tier jsonb; last_qty numeric; last_price bigint;
+BEGIN
+ seller:=public.market_vendor(p_actor,p_org,'marketplace.offers');
+ SELECT * INTO existing FROM public.vendor_offers WHERE id=p_offer AND vendor_id=seller FOR UPDATE;
+ IF NOT FOUND AND EXISTS(SELECT 1 FROM public.vendor_offers WHERE id=p_offer) THEN RETURN NULL; END IF;
+ IF existing.status='archived' OR (existing.id IS NOT NULL AND (p_payload->>'variantId')::uuid<>existing.variant_id) THEN
+  RAISE EXCEPTION 'An existing offer keeps its variant; an archived offer is immutable' USING ERRCODE='TP409'; END IF;
+ SELECT v.* INTO v_variant FROM public.product_variants v
+ JOIN public.products p ON p.id=v.product_id WHERE v.id=(p_payload->>'variantId')::uuid AND
+   ((v.is_active AND EXISTS(SELECT 1 FROM public.market_products mp WHERE mp.id=p.id)) OR
+     (p.proposed_by_vendor_id=seller AND v.is_active AND p.deleted_at IS NULL AND p.moderation_status NOT IN ('archived','unpublished'))
+     OR (existing.id IS NOT NULL AND p_payload->>'status' IN ('paused','archived')));
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p_payload->>'status'='active' AND NOT EXISTS(SELECT 1 FROM public.market_products p WHERE p.id=v_variant.product_id) THEN
+   RAISE EXCEPTION 'Publish the canonical product before activating an offer' USING ERRCODE='TP409'; END IF;
+
+ SELECT * INTO stock_unit FROM public.measurement_units WHERE code=v_variant.inventory_unit;
+ SELECT * INTO sales_unit FROM public.measurement_units WHERE code=p_payload->>'sellUnit';
+ min_q:=(p_payload->>'minimum')::numeric; max_q:=(p_payload->>'maximum')::numeric; step_q:=(p_payload->>'increment')::numeric;
+ packing:=(p_payload->>'packSize')::numeric;
+ IF stock_unit.dimension=sales_unit.dimension AND sales_unit.code NOT IN ('pack','set','spool','box','roll') AND packing=1 THEN
+   factor:=trim_scale(sales_unit.base_factor/stock_unit.base_factor);
+ ELSIF sales_unit.code IN ('pack','set','spool','box','roll') THEN factor:=packing;
+ ELSE RAISE EXCEPTION 'Units must share a dimension or use an explicit package size' USING ERRCODE='22023'; END IF;
+ IF factor*stock_unit.base_factor<>(CASE WHEN sales_unit.code IN ('pack','set','spool','box','roll')
+     THEN packing*stock_unit.base_factor ELSE sales_unit.base_factor END)
+   OR scale(factor)>12 OR (NOT stock_unit.fractional AND (mod(min_q*factor,1)<>0 OR mod(step_q*factor,1)<>0))
+   OR (NOT sales_unit.fractional AND (mod(min_q,1)<>0 OR mod(step_q,1)<>0))
+   OR max_q<min_q OR (max_q IS NOT NULL AND mod(max_q-min_q,step_q)<>0) THEN
+  RAISE EXCEPTION 'The unit conversion or quantity increments cannot be represented exactly' USING ERRCODE='22023'; END IF;
+
+ base_price:=(p_payload->>'priceMinor')::bigint; printed_mrp:=(p_payload->>'mrpMinor')::bigint;
+ IF printed_mrp IS NOT NULL AND base_price>printed_mrp THEN
+   RAISE EXCEPTION 'Price exceeds the declared MRP' USING ERRCODE='22023'; END IF;
+ last_qty:=min_q; last_price:=base_price;
+ FOR tier IN SELECT value FROM jsonb_array_elements(p_payload->'tiers') LOOP
+   IF (tier->>'minimum')::numeric<=last_qty OR (tier->>'minimum')::numeric>max_q
+      OR mod((tier->>'minimum')::numeric-min_q,step_q)<>0 OR (tier->>'priceMinor')::bigint>last_price THEN
+     RAISE EXCEPTION 'Wholesale thresholds must increase on allowed quantities and prices cannot increase' USING ERRCODE='22023';
+   END IF;
+   last_qty:=(tier->>'minimum')::numeric; last_price:=(tier->>'priceMinor')::bigint;
+ END LOOP;
+
+ -- Serialize updates per SKU and preserve existing offer-to-SKU identity for movement history.
+ INSERT INTO public.vendor_skus(vendor_id,variant_id,code)
+ VALUES(seller,v_variant.id,p_payload->>'sku') ON CONFLICT(vendor_id,code) DO NOTHING;
+ SELECT id INTO v_sku FROM public.vendor_skus WHERE vendor_id=seller AND code=p_payload->>'sku' AND variant_id=v_variant.id;
+ IF v_sku IS NULL OR (existing.sku_id IS NOT NULL AND existing.sku_id<>v_sku)
+    OR (existing.id IS NOT NULL AND existing.is_wholesale<>(p_payload->>'wholesaleOnly')::boolean) THEN
+   RAISE EXCEPTION 'Choose a unique seller SKU. An existing offer keeps its SKU and price channel' USING ERRCODE='TP409'; END IF;
+
+ INSERT INTO public.vendor_offers(id,vendor_id,variant_id,sku_id,seller_sku,unit_price_minor,mrp_minor,
+ currency,min_order_qty,max_order_qty,quantity_step,inventory_per_unit,pack_size,sell_unit,
+ is_wholesale,fulfillment_method,estimated_dispatch_days,return_terms,warranty_terms,status)
+ VALUES(p_offer,seller,v_variant.id,v_sku,p_payload->>'sku',base_price,printed_mrp,'INR',min_q,max_q,step_q,
+ factor,packing,sales_unit.code,(p_payload->>'wholesaleOnly')::boolean,p_payload->>'fulfillment',
+ (p_payload->>'dispatchDays')::integer,p_payload->>'returns',p_payload->>'warranty',p_payload->>'status')
+ ON CONFLICT(id) DO UPDATE SET unit_price_minor=base_price,mrp_minor=printed_mrp,compare_at_price_minor=NULL,
+ mrp_verified_at=CASE WHEN vendor_offers.mrp_minor IS NOT DISTINCT FROM printed_mrp THEN vendor_offers.mrp_verified_at END,
+ mrp_verified_by=CASE WHEN vendor_offers.mrp_minor IS NOT DISTINCT FROM printed_mrp THEN vendor_offers.mrp_verified_by END,
+ min_order_qty=min_q,max_order_qty=max_q,quantity_step=step_q,inventory_per_unit=factor,pack_size=packing,
+ sell_unit=sales_unit.code,fulfillment_method=EXCLUDED.fulfillment_method,estimated_dispatch_days=EXCLUDED.estimated_dispatch_days,
+ return_terms=EXCLUDED.return_terms,warranty_terms=EXCLUDED.warranty_terms,status=EXCLUDED.status
+ WHERE vendor_offers.vendor_id=seller AND vendor_offers.sku_id=v_sku AND vendor_offers.is_wholesale=EXCLUDED.is_wholesale;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ DELETE FROM public.price_tiers WHERE offer_id=p_offer;
+ INSERT INTO public.price_tiers(offer_id,min_qty,unit_price_minor)
+ SELECT p_offer,(value->>'minimum')::numeric,(value->>'priceMinor')::bigint FROM jsonb_array_elements(p_payload->'tiers');
+ PERFORM public.identity_audit(p_actor,'marketplace.offer.saved','vendor_offer',p_offer,p_request,p_payload);
+ RETURN jsonb_build_object('id',p_offer,'skuId',v_sku);
+END $$;
+
+CREATE FUNCTION public.market_move_stock(p_actor uuid,p_org uuid,p_key uuid,p_payload jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; target_sku uuid; loc uuid; target uuid; qty numeric; kind text; stock public.inventories;
+ other public.inventories; command public.stock_adjustments; payload_result jsonb; can_fraction boolean; movement_id uuid;
+BEGIN
+ seller:=public.market_vendor(p_actor,p_org,'marketplace.inventory');
+ target_sku:=(p_payload->>'skuId')::uuid; loc:=(p_payload->>'locationId')::uuid; target:=(p_payload->>'destinationId')::uuid;
+ qty:=(p_payload->>'quantity')::numeric; kind:=p_payload->>'operation';
+ SELECT u.fractional INTO can_fraction FROM public.vendor_skus s JOIN public.product_variants v ON v.id=s.variant_id
+  JOIN public.measurement_units u ON u.code=v.inventory_unit WHERE s.id=target_sku AND s.vendor_id=seller;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF qty IS NULL OR abs(qty)>1000000000000 OR scale(qty)>12 OR (NOT can_fraction AND mod(qty,1)<>0)
+   OR (kind='correction' AND qty<0) OR (kind='adjustment' AND qty=0)
+   OR (kind NOT IN ('correction','adjustment','threshold') AND qty<=0)
+   OR (kind='threshold' AND qty<0) OR (p_payload ? 'safetyStock' AND (kind<>'threshold' OR
+    (NOT can_fraction AND mod((p_payload->>'safetyStock')::numeric,1)<>0))) OR (kind='transfer' AND (target IS NULL OR target=loc))
+ THEN RAISE EXCEPTION 'Invalid stock operation quantity or destination' USING ERRCODE='22023'; END IF;
+
+ INSERT INTO public.stock_adjustments(vendor_id,idempotency_key,fingerprint) VALUES(seller,p_key,p_payload)
+  ON CONFLICT DO NOTHING;
+ SELECT * INTO command FROM public.stock_adjustments WHERE vendor_id=seller AND idempotency_key=p_key FOR UPDATE;
+ IF command.fingerprint<>p_payload THEN RAISE EXCEPTION 'This key was already used for a different request' USING ERRCODE='TP410'; END IF;
+ IF command.result IS NOT NULL THEN RETURN command.result; END IF;
+
+ IF NOT EXISTS(SELECT 1 FROM public.inventory_locations WHERE id=loc AND vendor_id=seller AND is_active)
+   OR (kind='transfer' AND NOT EXISTS(SELECT 1 FROM public.inventory_locations WHERE id=target AND vendor_id=seller AND is_active)) THEN
+   RAISE insufficient_privilege;
+ END IF;
+ INSERT INTO public.inventories(vendor_id,sku_id,location_id)
+ SELECT seller,target_sku,id FROM unnest(CASE WHEN kind='transfer' THEN ARRAY[loc,target] ELSE ARRAY[loc] END) id
+ ORDER BY id ON CONFLICT(sku_id,location_id) DO NOTHING;
+ PERFORM 1 FROM public.inventories WHERE sku_id=target_sku AND location_id IN (loc,target) ORDER BY location_id FOR UPDATE;
+ SELECT * INTO stock FROM public.inventories WHERE sku_id=target_sku AND location_id=loc;
+
+ IF (p_payload->>'version' IS NOT NULL AND stock.version<>(p_payload->>'version')::bigint)
+    OR (kind='initial' AND (stock.version<>0 OR stock.available_qty<>0)) THEN
+   RAISE EXCEPTION 'Stock changed. Reload the balance before retrying' USING ERRCODE='TP409'; END IF;
+ IF (kind='transfer' AND stock.sellable_qty<qty)
+   OR (kind='damaged' AND stock.available_qty-stock.reserved_qty-stock.damaged_qty<qty)
+   OR (kind='recovered' AND stock.damaged_qty<qty)
+   OR (kind='adjustment' AND stock.available_qty+qty<stock.reserved_qty+stock.damaged_qty)
+   OR (kind='correction' AND qty<stock.reserved_qty+stock.damaged_qty) THEN
+   RAISE EXCEPTION 'Insufficient stock for this operation' USING ERRCODE='TP411'; END IF;
+
+ UPDATE public.inventories SET available_qty=CASE kind WHEN 'transfer' THEN available_qty-qty
+   WHEN 'correction' THEN qty WHEN 'received' THEN available_qty+qty WHEN 'initial' THEN qty
+   WHEN 'adjustment' THEN available_qty+qty ELSE available_qty END,
+   damaged_qty=damaged_qty+CASE kind WHEN 'damaged' THEN qty WHEN 'recovered' THEN -qty ELSE 0 END,
+   low_stock_threshold=CASE WHEN kind='threshold' THEN qty ELSE low_stock_threshold END,
+   safety_qty=COALESCE((p_payload->>'safetyStock')::numeric,safety_qty),version=version+1
+ WHERE id=stock.id RETURNING * INTO other;
+ INSERT INTO public.inventory_movements(inventory_id,movement_type,delta_qty,reference_type,reference_id,actor_id,notes,balance_after)
+ VALUES(stock.id,CASE WHEN kind='transfer' THEN 'transfer_out' ELSE kind END,other.available_qty-stock.available_qty,
+  'stock_adjustment',p_key,p_actor,p_payload->>'reason',jsonb_build_object('physical',other.available_qty::text,
+    'damaged',other.damaged_qty::text,'reserved',other.reserved_qty::text,'sellable',other.sellable_qty::text,'version',other.version))
+ RETURNING id INTO movement_id;
+ IF kind='transfer' THEN
+   UPDATE public.inventories SET available_qty=available_qty+qty,version=version+1 WHERE sku_id=target_sku AND location_id=target
+    RETURNING * INTO other;
+   INSERT INTO public.inventory_movements(inventory_id,movement_type,delta_qty,reference_type,reference_id,actor_id,notes,balance_after)
+   VALUES(other.id,'transfer_in',qty,'stock_adjustment',p_key,p_actor,p_payload->>'reason',
+    jsonb_build_object('physical',other.available_qty::text,'damaged',other.damaged_qty::text,'reserved',other.reserved_qty::text,
+     'sellable',other.sellable_qty::text,'version',other.version));
+ END IF;
+ payload_result:=jsonb_build_object('id',movement_id,'inventoryId',stock.id);
+ UPDATE public.stock_adjustments SET result=payload_result WHERE vendor_id=seller AND idempotency_key=p_key;
+ PERFORM public.identity_audit(p_actor,'marketplace.inventory.'||kind,'inventory',stock.id,p_request,p_payload);
+ RETURN payload_result;
+END $$;
+
+REVOKE ALL ON FUNCTION public.market_vendor(uuid,uuid,text),public.market_on_partner_decision(),
+ public.market_category_attributes(uuid),public.market_valid_attribute(text,uuid,text),
+ public.market_save_product(uuid,uuid,uuid,jsonb,integer,text),public.market_review(uuid,uuid,uuid,text,text,integer,text),
+ public.market_offer(uuid,uuid,uuid,jsonb,text),public.market_move_stock(uuid,uuid,uuid,jsonb,text)
+ FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON public.market_products FROM PUBLIC,anon,authenticated;
+-- <<< END MIGRATION: 0013_marketplace_operations.sql
+
+-- >>> BEGIN MIGRATION: 0014_marketplace_discovery.sql
+CREATE INDEX market_inventory_sku_active ON public.inventories(sku_id,location_id) INCLUDE(sellable_qty);
+CREATE INDEX market_offer_live_variant ON public.vendor_offers(variant_id,unit_price_minor,id)
+ WHERE status='active' AND moderation_status='eligible';
+CREATE INDEX market_product_media_approved ON public.product_media(product_id,is_primary DESC,sort_order,id)
+ WHERE moderation_status='approved';
+CREATE INDEX market_wishlist_cursor ON public.wishlist_items(wishlist_id,product_id);
+CREATE INDEX market_collection_items_order ON public.collection_items(collection_id,sort_order,product_id);
+
+-- Offer projections never include SKU codes, raw balances, warehouse identifiers, or private contacts.
+CREATE VIEW public.market_offer_stock AS
+ SELECT o.id, v.product_id, o.variant_id, o.vendor_id,e.display_name AS seller,
+ true AS verified,o.unit_price_minor,CASE WHEN o.mrp_verified_at IS NOT NULL THEN o.mrp_minor END AS mrp_minor,
+ o.currency,o.min_order_qty,o.max_order_qty,o.quantity_step,
+ o.sell_unit,o.inventory_per_unit,o.pack_size,v.inventory_unit,o.is_wholesale,o.fulfillment_method,
+ o.estimated_dispatch_days,o.return_terms,o.warranty_terms,
+ COALESCE(stock.highest,0) AS capacity,
+ COALESCE(stock.highest,0)>=o.min_order_qty*o.inventory_per_unit AS in_stock,
+ EXISTS(SELECT 1 FROM public.price_tiers t WHERE t.offer_id=o.id) OR o.is_wholesale AS wholesale
+ FROM public.vendor_offers o
+ JOIN public.product_variants v ON v.id=o.variant_id AND v.is_active
+ JOIN public.vendors e ON e.id=o.vendor_id AND e.is_active AND e.verification_status='approved'
+ JOIN public.organizations org ON org.id=e.organization_id AND org.is_active AND org.verification_status='approved'
+ LEFT JOIN LATERAL (
+   SELECT max(i.sellable_qty) AS highest FROM public.inventories i
+   JOIN public.inventory_locations l ON l.id=i.location_id AND l.is_active
+   WHERE i.sku_id=o.sku_id AND (o.fulfillment_method<>'pickup' OR l.kind='store')
+ ) stock ON true
+ WHERE o.status IN ('active','out_of_stock') AND o.moderation_status='eligible';
+CREATE VIEW public.market_offers AS
+ SELECT o.* FROM public.market_offer_stock o JOIN public.market_products p ON p.id=o.product_id;
+
+CREATE VIEW public.market_offer_display AS
+ SELECT id,product_id,variant_id,vendor_id,seller,verified,unit_price_minor::text AS "priceMinor",
+ mrp_minor::text AS "mrpMinor",currency,min_order_qty::text AS minimum,max_order_qty::text AS maximum,
+ quantity_step::text AS increment,sell_unit AS "sellUnit",inventory_unit AS "inventoryUnit",
+ pack_size::text AS "packSize",is_wholesale AS "wholesaleOnly",wholesale,fulfillment_method AS fulfillment,
+ estimated_dispatch_days AS "dispatchDays",return_terms AS returns,warranty_terms AS warranty,in_stock AS "inStock",
+ COALESCE((SELECT jsonb_agg(jsonb_build_object('minimum',min_qty::text,'priceMinor',unit_price_minor::text)
+        ORDER BY min_qty) FROM public.price_tiers WHERE offer_id=market_offers.id),'[]') AS tiers
+ FROM public.market_offers;
+
+CREATE FUNCTION public.market_quote(p_offer uuid,p_qty numeric)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public AS $$
+DECLARE offer public.market_offers; price bigint; required_stock numeric; subtotal numeric;
+BEGIN
+ SELECT * INTO offer FROM public.market_offers WHERE id=p_offer;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p_qty IS NULL OR p_qty<offer.min_order_qty OR p_qty>offer.max_order_qty
+   OR p_qty>1000000000 OR scale(p_qty)>6 OR mod(p_qty-offer.min_order_qty,offer.quantity_step)<>0 THEN
+   RAISE EXCEPTION 'Quantity must satisfy the offer minimum, maximum and increment' USING ERRCODE='22023';
+ END IF;
+ SELECT t.unit_price_minor INTO price FROM public.price_tiers t WHERE t.offer_id=p_offer AND t.min_qty<=p_qty
+  ORDER BY t.min_qty DESC LIMIT 1;
+ price:=COALESCE(price,offer.unit_price_minor);
+ required_stock:=trim_scale(p_qty*offer.inventory_per_unit);
+ subtotal:=round(p_qty*price);
+ RETURN jsonb_build_object('offerId',offer.id,'currency',offer.currency,'quantity',trim_scale(p_qty)::text,
+  'sellUnit',offer.sell_unit,'inventoryUnit',offer.inventory_unit,'inventoryQuantity',required_stock::text,
+  'unitPriceMinor',price::text,'subtotalMinor',subtotal::text,'inStock',offer.capacity>=required_stock);
+END $$;
+
+CREATE FUNCTION public.market_normalize(value text) RETURNS text
+ LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog,public AS $$
+ SELECT btrim(regexp_replace(lower(COALESCE(value,'')), '[[:space:][:punct:]]+', ' ', 'g'))
+$$;
+
+CREATE TABLE public.market_search_documents (
+ product_id uuid PRIMARY KEY REFERENCES public.products(id) ON DELETE CASCADE,
+ name text NOT NULL, model text NOT NULL, brand text NOT NULL, category text NOT NULL,
+ terms text NOT NULL,
+ document tsvector GENERATED ALWAYS AS (
+   setweight(to_tsvector('simple',name||' '||model),'A') ||
+   setweight(to_tsvector('simple',brand||' '||category),'B') ||
+   setweight(to_tsvector('simple',terms),'C')
+ ) STORED
+);
+CREATE INDEX market_search_document ON public.market_search_documents USING gin(document);
+CREATE INDEX market_search_name_trgm ON public.market_search_documents USING gin(name gin_trgm_ops);
+CREATE INDEX market_search_model_exact ON public.market_search_documents(model) WHERE model<>'';
+CREATE INDEX market_search_model_trgm ON public.market_search_documents USING gin(model gin_trgm_ops);
+CREATE INDEX market_search_brand_trgm ON public.market_search_documents USING gin(brand gin_trgm_ops);
+CREATE INDEX market_search_name_prefix ON public.market_search_documents(name text_pattern_ops);
+ALTER TABLE public.market_search_documents ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.market_search_documents FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.market_index_product(p_id uuid) RETURNS void
+ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.market_search_documents(product_id,name,model,brand,category,terms)
+ SELECT p.id,public.market_normalize(p.title),public.market_normalize(p.model_number),public.market_normalize(b.name),
+ public.market_normalize(c.name),public.market_normalize(concat_ws(' ',p.subtitle,p.description,p.manufacturer,p.compatibility,
+  (SELECT string_agg(av.value_text,' ') FROM public.product_attribute_values av
+   JOIN public.product_attributes a ON a.id=av.attribute_id AND a.is_searchable WHERE av.product_id=p.id),
+  (SELECT string_agg(av.value_text,' ') FROM public.variant_attribute_values av
+   JOIN public.product_variants v ON v.id=av.variant_id AND v.is_active
+   JOIN public.product_attributes a ON a.id=av.attribute_id AND a.is_searchable WHERE v.product_id=p.id)))
+ FROM public.products p JOIN public.categories c ON c.id=p.category_id
+ LEFT JOIN public.brands b ON b.id=p.brand_id WHERE p.id=p_id
+ ON CONFLICT(product_id) DO UPDATE SET name=EXCLUDED.name,model=EXCLUDED.model,brand=EXCLUDED.brand,
+ category=EXCLUDED.category,terms=EXCLUDED.terms
+$$;
+SELECT public.market_index_product(id) FROM public.products;
+
+CREATE FUNCTION public.market_index_change() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF TG_TABLE_NAME='products' THEN PERFORM public.market_index_product(NEW.id);
+ ELSIF TG_TABLE_NAME='brands' THEN
+   PERFORM public.market_index_product(id) FROM public.products WHERE brand_id=NEW.id;
+ ELSE
+   PERFORM public.market_index_product(id) FROM public.products WHERE category_id=NEW.id;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER trg_market_search_product AFTER INSERT OR UPDATE OF title,subtitle,description,brand_id,category_id,
+ model_number,manufacturer,compatibility,revision ON public.products FOR EACH ROW EXECUTE FUNCTION public.market_index_change();
+CREATE TRIGGER trg_market_search_brand AFTER UPDATE OF name ON public.brands
+ FOR EACH ROW WHEN (OLD.name IS DISTINCT FROM NEW.name) EXECUTE FUNCTION public.market_index_change();
+CREATE TRIGGER trg_market_search_category AFTER UPDATE OF name ON public.categories
+ FOR EACH ROW WHEN (OLD.name IS DISTINCT FROM NEW.name) EXECUTE FUNCTION public.market_index_change();
+
+CREATE VIEW public.market_attribute_values AS
+ SELECT av.product_id,a.code,av.value_text,NULL::uuid AS variant_id
+ FROM public.product_attribute_values av JOIN public.product_attributes a ON a.id=av.attribute_id AND a.is_filterable
+ UNION ALL
+ SELECT v.product_id,a.code,av.value_text,av.variant_id
+ FROM public.variant_attribute_values av JOIN public.product_variants v ON v.id=av.variant_id AND v.is_active
+ JOIN public.product_attributes a ON a.id=av.attribute_id AND a.is_filterable;
+
+CREATE VIEW public.market_verified_ratings AS
+ SELECT r.product_id,round(avg(r.rating),2) AS average,count(*)::int AS count
+ FROM public.product_reviews r JOIN public.order_items oi ON oi.id=r.order_item_id
+ JOIN public.orders o ON o.id=oi.order_id AND o.user_id=r.user_id AND o.status='delivered'
+ JOIN public.product_variants v ON v.id=oi.variant_id AND v.product_id=r.product_id
+ WHERE r.moderation_status='published' GROUP BY r.product_id;
+
+-- Match all selected variant attributes on a single variant and match seller/price/stock on a single offer.
+CREATE FUNCTION public.market_matching(
+ p_term text,p_category text,p_filters jsonb,p_sort text
+) RETURNS TABLE(id uuid,sort_key numeric,offer_id uuid,price_minor bigint,currency char(3),in_stock boolean,wholesale boolean)
+ LANGUAGE sql STABLE AS $$
+ WITH query AS MATERIALIZED (
+   SELECT raw,COALESCE(s.replacement,raw) AS term,
+    plainto_tsquery('simple',COALESCE(s.replacement,raw)) AS fulltext,
+    to_tsquery('simple',COALESCE(
+      (SELECT string_agg(quote_literal(word)||':*',' & ') FROM unnest(regexp_split_to_array(COALESCE(s.replacement,raw),' +')) word WHERE word<>''),
+      '')) AS prefix
+   FROM (SELECT public.market_normalize(p_term) AS raw) normalized
+   LEFT JOIN public.search_synonyms s ON s.term=raw AND s.language='und'
+ ), exact_models AS MATERIALIZED (
+   SELECT p.id FROM query q JOIN public.market_search_documents d ON d.model=q.raw AND d.model<>''
+   JOIN public.market_products p ON p.id=d.product_id
+   WHERE (p_category IS NULL OR p_category=ANY(p.path_slugs))
+    AND (p_filters->'brands' IS NULL OR p_filters->'brands' ? p.brand_slug)
+ ), candidate_ids AS MATERIALIZED (
+   SELECT p.id,0::numeric AS relevance
+   FROM query q CROSS JOIN public.market_products p
+   WHERE q.raw='' AND (p_category IS NULL OR p_category=ANY(p.path_slugs))
+    AND (p_filters->'brands' IS NULL OR p_filters->'brands' ? p.brand_slug)
+   UNION ALL
+   SELECT id,70000::numeric FROM exact_models
+   UNION ALL
+   SELECT p.id,(
+       CASE WHEN q.raw=d.name THEN 80000 WHEN q.raw=d.model THEN 70000
+         WHEN q.raw=d.brand THEN 60000 WHEN q.term=d.category THEN 45000 WHEN d.document@@q.fulltext THEN 35000
+         WHEN d.document@@q.prefix THEN 25000 ELSE 15000 END)
+       + round(1000*GREATEST(similarity(d.name,q.term),similarity(d.brand,q.term),similarity(d.model,q.term))::numeric)
+   FROM query q JOIN public.market_search_documents d ON (
+     d.document@@q.fulltext OR d.document@@q.prefix OR
+     (length(q.term)>=3 AND (d.name % q.term OR d.brand % q.term OR d.model % q.term OR d.name %> q.term))
+   )
+   JOIN public.market_products p ON p.id=d.product_id
+   WHERE q.raw<>'' AND NOT EXISTS (SELECT 1 FROM exact_models) AND (p_category IS NULL OR p_category=ANY(p.path_slugs))
+    AND (p_filters->'brands' IS NULL OR p_filters->'brands' ? p.brand_slug)
+ )
+ SELECT c.id,
+   CASE p_sort
+     WHEN 'price_asc' THEN -COALESCE(best.unit_price_minor,9223372036854775807)
+     WHEN 'price_desc' THEN COALESCE(best.unit_price_minor,-1)
+     WHEN 'rating' THEN COALESCE(rating.average,-1)
+     WHEN 'newest' THEN extract(epoch FROM COALESCE(p.published_at,p.created_at))*1000000
+     ELSE c.relevance+CASE WHEN best.in_stock THEN 100 ELSE 0 END
+   END::numeric,
+   best.id,best.unit_price_minor,best.currency,COALESCE(best.in_stock,false),COALESCE(best.wholesale,false)
+ FROM candidate_ids c JOIN public.products p ON p.id=c.id
+ LEFT JOIN LATERAL (
+   SELECT v.average FROM public.market_verified_ratings v
+   WHERE (p_sort='rating' OR p_filters ? 'minimumRating') AND v.product_id=c.id
+ ) rating ON true
+ LEFT JOIN LATERAL (
+   SELECT o.id,o.unit_price_minor,o.currency,o.in_stock,o.wholesale
+   FROM public.market_offer_stock o WHERE o.product_id=c.id
+   AND (p_filters->>'minPrice' IS NULL OR o.unit_price_minor>=(p_filters->>'minPrice')::bigint)
+   AND (p_filters->>'maxPrice' IS NULL OR o.unit_price_minor<=(p_filters->>'maxPrice')::bigint)
+   AND (p_filters->>'seller' IS NULL OR o.vendor_id=(p_filters->>'seller')::uuid)
+   AND (p_filters->>'unit' IS NULL OR o.sell_unit=p_filters->>'unit')
+   AND (p_filters->>'wholesale' IS NULL OR o.wholesale=(p_filters->>'wholesale')::boolean)
+   AND (p_filters->>'available' IS NULL OR o.in_stock=(p_filters->>'available')::boolean)
+   AND NOT EXISTS (
+     SELECT 1 FROM jsonb_each(COALESCE(p_filters->'attributes','{}')) f
+     WHERE NOT EXISTS(SELECT 1 FROM public.market_attribute_values av
+        WHERE av.product_id=c.id AND (av.variant_id IS NULL OR av.variant_id=o.variant_id)
+          AND av.code=f.key AND f.value ? av.value_text)
+   )
+   ORDER BY o.in_stock DESC,o.unit_price_minor,o.estimated_dispatch_days,o.id LIMIT 1
+ ) best ON true
+ WHERE (p_filters->>'minimumRating' IS NULL OR rating.average>=(p_filters->>'minimumRating')::numeric)
+ AND (best.id IS NOT NULL OR (
+   NOT (p_filters ?| ARRAY['minPrice','maxPrice','seller','unit','wholesale'])
+   AND COALESCE((p_filters->>'available')::boolean,false)=false
+   AND NOT EXISTS (
+     SELECT 1 FROM jsonb_each(COALESCE(p_filters->'attributes','{}')) f
+     WHERE NOT EXISTS(SELECT 1 FROM public.market_attribute_values av WHERE av.product_id=c.id
+         AND av.variant_id IS NULL AND av.code=f.key AND f.value ? av.value_text)
+   )
+   AND (p_filters->>'available' IS DISTINCT FROM 'false' OR NOT EXISTS (
+      SELECT 1 FROM public.market_offer_stock o WHERE o.product_id=c.id AND o.in_stock))
+ ));
+$$;
+
+CREATE VIEW public.market_product_cards AS
+ SELECT p.id,p.slug,p.title,p.brand,p.category_slug AS "categorySlug",p.subtitle,
+   (SELECT m.id FROM public.product_media m LEFT JOIN public.product_variants v ON v.id=m.variant_id
+    WHERE m.product_id=p.id AND m.moderation_status='approved' AND m.media_type='image'
+     AND (m.variant_id IS NULL OR v.is_active)
+    ORDER BY (m.variant_id IS NULL) DESC,m.is_primary DESC,m.sort_order,m.id LIMIT 1) AS "imageId",
+   COALESCE(p.published_at,p.created_at) AS "publishedAt",
+   (SELECT jsonb_build_object('average',v.average,'count',v.count) FROM public.market_verified_ratings v WHERE v.product_id=p.id) AS rating
+ FROM public.market_products p;
+
+CREATE VIEW public.market_stores AS
+ SELECT s.id,s.store_name AS name,s.description,s.locality,s.city,s.state,s.pin_code AS "pinCode",
+ s.address_line1 AS address,s.photo_urls AS photos,o.support_phone_e164 AS phone,o.support_email AS email,
+ s.latitude,s.longitude,true AS verified
+ FROM public.local_stores s JOIN public.organizations o ON o.id=s.organization_id
+ WHERE s.is_active AND s.verification_status='approved' AND o.is_active AND o.verification_status='approved';
+CREATE INDEX market_store_locality ON public.local_stores(lower(locality),id) WHERE is_active AND verification_status='approved';
+
+REVOKE ALL ON public.market_verified_ratings,public.market_offer_stock,public.market_offers,public.market_offer_display,public.market_attribute_values,
+ public.market_product_cards,public.market_stores FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.market_quote(uuid,numeric),public.market_normalize(text),public.market_index_product(uuid),
+ public.market_index_change(),public.market_matching(text,text,jsonb,text) FROM PUBLIC,anon,authenticated;
+
+-- The API and worker roles are provisioned by the deployment operator, consistent with identity.
+DO $$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.market_verified_ratings,public.market_categories,public.market_products,public.market_offer_stock,public.market_offers,public.market_offer_display,
+   public.market_attribute_values,public.market_product_cards,public.market_stores,public.market_search_documents,
+   public.vendors,public.vendor_skus,public.vendor_offers,public.price_tiers,public.product_variants,
+   public.product_attribute_values,public.variant_attribute_values,public.measurement_units,public.product_attributes,
+   public.category_attributes,public.attribute_options,public.product_revisions,public.catalog_review_history,
+   public.inventories,public.inventory_movements,public.store_operating_hours,public.store_inventory_locations,public.product_media,
+   public.search_synonyms,public.product_collections,public.collection_items,public.homepage_sections,public.banners,public.brands
+  TO tailorpath_api;
+  GRANT SELECT,INSERT,UPDATE ON public.inventory_locations TO tailorpath_api;
+  GRANT SELECT,INSERT,DELETE ON public.wishlists,public.wishlist_items TO tailorpath_api;
+  GRANT SELECT,INSERT,UPDATE,DELETE ON public.recently_viewed_products TO tailorpath_api;
+  GRANT INSERT ON public.search_events TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.market_vendor(uuid,uuid,text),public.market_category_attributes(uuid),
+   public.market_valid_attribute(text,uuid,text),public.market_save_product(uuid,uuid,uuid,jsonb,integer,text),
+   public.market_review(uuid,uuid,uuid,text,text,integer,text),public.market_offer(uuid,uuid,uuid,jsonb,text),
+   public.market_move_stock(uuid,uuid,uuid,jsonb,text),public.market_quote(uuid,numeric),public.market_normalize(text),
+   public.market_matching(text,text,jsonb,text),public.market_category_is_public(uuid) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0014_marketplace_discovery.sql
+
+-- >>> BEGIN MIGRATION: 0015_marketplace_workspaces.sql
+CREATE FUNCTION public.market_admin_save(p_actor uuid,p_kind text,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE output jsonb; attr uuid; target uuid:=COALESCE(p_id,gen_random_uuid());
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ CASE p_kind
+ WHEN 'category' THEN
+   IF p_id IS NULL OR EXISTS(SELECT 1 FROM public.categories WHERE id=p_id) THEN
+     INSERT INTO public.categories(id,parent_id,slug,name,description,image_url,sort_order,is_active,is_featured)
+     VALUES(target,(p->>'parentId')::uuid,p->>'slug',p->>'name',p->>'description',p->>'imageUrl',(p->>'sortOrder')::int,
+        (p->>'active')::boolean,(p->>'featured')::boolean)
+     ON CONFLICT(id) DO UPDATE SET (parent_id,slug,name,description,image_url,sort_order,is_active,is_featured)=
+       (EXCLUDED.parent_id,EXCLUDED.slug,EXCLUDED.name,EXCLUDED.description,EXCLUDED.image_url,EXCLUDED.sort_order,EXCLUDED.is_active,EXCLUDED.is_featured)
+     RETURNING to_jsonb(categories) INTO output;
+   END IF;
+ WHEN 'brand' THEN
+   IF p_id IS NULL OR EXISTS(SELECT 1 FROM public.brands WHERE id=p_id) THEN
+     INSERT INTO public.brands(id,slug,name,logo_url,website_url,is_active)
+     VALUES(target,p->>'slug',p->>'name',p->>'logoUrl',p->>'websiteUrl',(p->>'active')::boolean)
+     ON CONFLICT(id) DO UPDATE SET (slug,name,logo_url,website_url,is_active)=
+       (EXCLUDED.slug,EXCLUDED.name,EXCLUDED.logo_url,EXCLUDED.website_url,EXCLUDED.is_active)
+     RETURNING to_jsonb(brands) INTO output;
+   END IF;
+ WHEN 'attribute' THEN
+   SELECT id INTO attr FROM public.product_attributes WHERE code=p->>'code' FOR UPDATE;
+   IF EXISTS(SELECT 1 FROM public.product_attributes WHERE id=attr AND data_type<>p->>'type')
+   AND (EXISTS(SELECT 1 FROM public.product_attribute_values WHERE attribute_id=attr)
+     OR EXISTS(SELECT 1 FROM public.variant_attribute_values WHERE attribute_id=attr)) THEN
+     RAISE EXCEPTION 'An attribute in use keeps its data type' USING ERRCODE='TP409';
+   END IF;
+   INSERT INTO public.product_attributes(code,name,data_type,is_searchable,is_filterable)
+   VALUES(p->>'code',p->>'name',p->>'type',(p->>'searchable')::boolean,(p->>'filterable')::boolean)
+   ON CONFLICT(code) DO UPDATE SET (name,data_type,is_searchable,is_filterable)=
+      (EXCLUDED.name,EXCLUDED.data_type,EXCLUDED.is_searchable,EXCLUDED.is_filterable) RETURNING id INTO attr;
+   INSERT INTO public.category_attributes(category_id,attribute_id,required,variant)
+   VALUES((p->>'categoryId')::uuid,attr,(p->>'required')::boolean,(p->>'variant')::boolean)
+   ON CONFLICT(category_id,attribute_id) DO UPDATE SET(required,variant)=(EXCLUDED.required,EXCLUDED.variant);
+   INSERT INTO public.attribute_options(attribute_id,value,label)
+   SELECT attr,value->>'value',value->>'label' FROM jsonb_array_elements(p->'options')
+    ON CONFLICT(attribute_id,value) DO UPDATE SET label=EXCLUDED.label;
+   PERFORM public.market_index_product(id) FROM public.products x WHERE EXISTS(
+      SELECT 1 FROM public.product_attribute_values pv WHERE pv.product_id=x.id AND pv.attribute_id=attr
+   ) OR EXISTS(SELECT 1 FROM public.product_variants v JOIN public.variant_attribute_values av ON av.variant_id=v.id
+      WHERE v.product_id=x.id AND av.attribute_id=attr);
+   target:=attr;
+   output:=jsonb_build_object('id',attr);
+ WHEN 'collection' THEN
+   IF p_id IS NULL OR EXISTS(SELECT 1 FROM public.product_collections WHERE id=p_id AND vendor_id IS NULL) THEN
+     INSERT INTO public.product_collections(id,slug,title,description,active,featured,sort_order)
+      VALUES(target,p->>'slug',p->>'title',p->>'description',(p->>'active')::boolean,(p->>'featured')::boolean,(p->>'sortOrder')::integer)
+      ON CONFLICT(id) DO UPDATE SET (slug,title,description,active,featured,sort_order)=
+       (EXCLUDED.slug,EXCLUDED.title,EXCLUDED.description,EXCLUDED.active,EXCLUDED.featured,EXCLUDED.sort_order)
+      RETURNING to_jsonb(product_collections) INTO output;
+     DELETE FROM public.collection_items WHERE collection_id=target;
+     INSERT INTO public.collection_items(collection_id,product_id,sort_order)
+       SELECT target,value::uuid,n FROM jsonb_array_elements_text(p->'products') WITH ORDINALITY j(value,n);
+   END IF;
+ WHEN 'homepage' THEN
+   INSERT INTO public.homepage_sections(title,collection_id,sort_order,active)
+    VALUES(p->>'title',(p->>'collectionId')::uuid,(p->>'sortOrder')::integer,(p->>'active')::boolean)
+    ON CONFLICT(collection_id) DO UPDATE SET (title,sort_order,active)=(EXCLUDED.title,EXCLUDED.sort_order,EXCLUDED.active)
+    RETURNING id,to_jsonb(homepage_sections) INTO target,output;
+ WHEN 'banner' THEN
+   IF p_id IS NULL OR EXISTS(SELECT 1 FROM public.banners WHERE id=p_id AND placement IN ('home_hero','shop_top')) THEN
+     INSERT INTO public.banners(id,placement,title,subtitle,image_url,deep_link,sort_order,is_active)
+     VALUES(target,'shop_top',p->>'title',p->>'subtitle',p->>'imageUrl',
+       CASE WHEN p->>'collectionId' IS NOT NULL THEN '/collection/'||(p->>'collectionId') END,
+       (p->>'sortOrder')::integer,(p->>'active')::boolean)
+     ON CONFLICT(id) DO UPDATE SET (title,subtitle,image_url,deep_link,sort_order,is_active)=
+       (EXCLUDED.title,EXCLUDED.subtitle,EXCLUDED.image_url,EXCLUDED.deep_link,EXCLUDED.sort_order,EXCLUDED.is_active)
+     RETURNING to_jsonb(banners) INTO output;
+   END IF;
+ WHEN 'synonym' THEN
+   INSERT INTO public.search_synonyms(term,replacement) VALUES(public.market_normalize(p->>'term'),public.market_normalize(p->>'replacement'))
+    ON CONFLICT(term) DO UPDATE SET replacement=EXCLUDED.replacement RETURNING to_jsonb(search_synonyms) INTO output;
+ WHEN 'offer' THEN
+   UPDATE public.vendor_offers SET moderation_status=p->>'status' WHERE id=p_id RETURNING to_jsonb(vendor_offers) INTO output;
+ WHEN 'offer_mrp' THEN
+   UPDATE public.vendor_offers SET mrp_verified_at=CASE WHEN (p->>'verified')::boolean THEN now() END,
+    mrp_verified_by=CASE WHEN (p->>'verified')::boolean THEN p_actor END
+   WHERE id=p_id AND mrp_minor=(p->>'mrpMinor')::bigint RETURNING to_jsonb(vendor_offers) INTO output;
+ ELSE RAISE invalid_parameter_value;
+ END CASE;
+ IF output IS NOT NULL THEN PERFORM public.identity_audit(p_actor,'marketplace.'||p_kind||'.saved',p_kind,target,p_request,p); END IF;
+ RETURN output;
+END $$;
+
+CREATE FUNCTION public.market_media_change(p_actor uuid,p_org uuid,p_product uuid,p_media uuid,p_action text,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; product public.products; asset public.product_media; vid uuid; replacing uuid;
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ ELSE
+   seller:=public.market_vendor(p_actor,p_org,'marketplace.catalog');
+ END IF;
+ SELECT * INTO product FROM public.products WHERE id=p_product AND deleted_at IS NULL
+  AND (seller IS NULL OR proposed_by_vendor_id=seller) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF seller IS NOT NULL AND (product.moderation_status NOT IN ('draft','rejected','changes_requested') OR product.published_at IS NOT NULL)
+ THEN RAISE EXCEPTION 'Media changes require an editable draft' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO asset FROM public.product_media WHERE id=p_media AND product_id=p_product;
+ CASE p_action
+ WHEN 'begin' THEN
+   IF product.moderation_status IN ('archived','submitted','under_review','pending','published','approved')
+   THEN RAISE EXCEPTION 'Upload media while the product is an editable draft' USING ERRCODE='TP409'; END IF;
+   vid:=(p->>'variantId')::uuid;
+   IF vid IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.product_variants WHERE id=vid AND product_id=p_product AND is_active)
+   THEN RAISE invalid_parameter_value; END IF;
+   IF (SELECT count(*) FROM public.product_media WHERE product_id=p_product AND moderation_status IN ('uploading','pending','approved'))>=36
+   THEN RAISE EXCEPTION 'Remove one image before adding another' USING ERRCODE='TP409'; END IF;
+   INSERT INTO public.product_media(id,product_id,variant_id,storage_path,alt_text,sort_order,is_primary,moderation_status,uploaded_by)
+   VALUES(p_media,p_product,vid,p_product::text||'/'||p_media::text,p->>'alt',(p->>'order')::integer,
+     (p->>'primary')::boolean,'uploading',p_actor) RETURNING * INTO asset;
+ WHEN 'finish' THEN
+   IF asset.moderation_status IS DISTINCT FROM 'uploading' OR asset.uploaded_by IS DISTINCT FROM p_actor THEN RETURN NULL; END IF;
+   replacing:=(p->>'replace')::uuid;
+   IF replacing IS NOT NULL THEN
+     UPDATE public.product_media SET moderation_status='removed',is_primary=false WHERE id=replacing
+       AND product_id=p_product AND moderation_status IN ('pending','approved');
+     IF NOT FOUND THEN RAISE EXCEPTION 'Replacement image is outside this catalog draft' USING ERRCODE='TP409'; END IF;
+   END IF;
+   IF asset.is_primary THEN UPDATE public.product_media SET is_primary=false
+     WHERE product_id=p_product AND variant_id IS NOT DISTINCT FROM asset.variant_id AND id<>p_media; END IF;
+   UPDATE public.product_media SET moderation_status='pending' WHERE id=p_media RETURNING * INTO asset;
+ WHEN 'edit' THEN
+   IF asset.moderation_status NOT IN ('pending','approved') OR asset.id IS NULL THEN RETURN NULL; END IF;
+   vid:=(p->>'variantId')::uuid;
+   IF vid IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.product_variants WHERE id=vid AND product_id=p_product AND is_active)
+   THEN RAISE invalid_parameter_value; END IF;
+   IF (p->>'primary')::boolean THEN UPDATE public.product_media SET is_primary=false
+     WHERE product_id=p_product AND variant_id IS NOT DISTINCT FROM vid AND id<>p_media; END IF;
+   UPDATE public.product_media SET variant_id=vid,alt_text=p->>'alt',sort_order=(p->>'order')::integer,
+    is_primary=(p->>'primary')::boolean WHERE id=p_media RETURNING * INTO asset;
+ WHEN 'approve','reject' THEN
+   IF seller IS NOT NULL THEN RAISE insufficient_privilege; END IF;
+   IF asset.moderation_status IS DISTINCT FROM 'pending' THEN RETURN NULL; END IF;
+   UPDATE public.product_media SET moderation_status=CASE WHEN p_action='approve' THEN 'approved' ELSE 'rejected' END
+    WHERE id=p_media RETURNING * INTO asset;
+ WHEN 'remove' THEN
+   IF asset.id IS NULL THEN RETURN NULL; END IF;
+   UPDATE public.product_media SET moderation_status='removed',is_primary=false WHERE id=p_media RETURNING * INTO asset;
+ ELSE RAISE invalid_parameter_value;
+ END CASE;
+ PERFORM public.identity_audit(p_actor,'marketplace.media.'||p_action,'product_media',p_media,p_request);
+ RETURN to_jsonb(asset)-'public_url';
+END $$;
+
+CREATE FUNCTION public.market_wishlist_add(p_user uuid,p_products uuid[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE list uuid;
+BEGIN
+ INSERT INTO public.wishlists(user_id) VALUES(p_user) ON CONFLICT(user_id) DO UPDATE SET user_id=EXCLUDED.user_id RETURNING id INTO list;
+ INSERT INTO public.wishlist_items(wishlist_id,product_id)
+ SELECT list,id FROM public.market_products WHERE id=ANY(p_products) ON CONFLICT DO NOTHING;
+ RETURN jsonb_build_object('saved',COALESCE((SELECT jsonb_agg(product_id) FROM public.wishlist_items
+   WHERE wishlist_id=list AND product_id=ANY(p_products)),'[]'));
+END $$;
+
+CREATE FUNCTION public.market_recent(p_user uuid,p_product uuid) RETURNS jsonb
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ PERFORM 1 FROM public.profiles WHERE id=p_user FOR UPDATE;
+ INSERT INTO public.recently_viewed_products(user_id,product_id)
+ SELECT p_user,id FROM public.market_products WHERE id=p_product
+ ON CONFLICT(user_id,product_id) DO UPDATE SET viewed_at=now();
+ DELETE FROM public.recently_viewed_products WHERE user_id=p_user AND product_id IN (
+   SELECT product_id FROM public.recently_viewed_products WHERE user_id=p_user ORDER BY viewed_at DESC,product_id DESC OFFSET 100
+ );
+ RETURN jsonb_build_object('saved',true);
+END $$;
+
+CREATE TABLE public.catalog_imports (
+ id uuid PRIMARY KEY, vendor_id uuid NOT NULL REFERENCES public.vendors(id), organization_id uuid NOT NULL REFERENCES public.organizations(id),
+ actor_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL, input jsonb NOT NULL, state text NOT NULL DEFAULT 'queued'
+ CHECK(state IN ('queued','completed','failed')), result jsonb, created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.catalog_imports ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.catalog_imports FROM PUBLIC,anon,authenticated;
+CREATE TRIGGER trg_catalog_import_updated BEFORE UPDATE ON public.catalog_imports FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+CREATE FUNCTION public.market_begin_import(p_actor uuid,p_org uuid,p_id uuid,p_input jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; job public.catalog_imports;
+BEGIN
+ seller:=public.market_vendor(p_actor,p_org,'marketplace.offers');
+ IF jsonb_array_length(p_input->'offers') NOT BETWEEN 1 AND 100 THEN RAISE invalid_parameter_value; END IF;
+ INSERT INTO public.catalog_imports(id,vendor_id,organization_id,actor_id,input) VALUES(p_id,seller,p_org,p_actor,p_input)
+  ON CONFLICT DO NOTHING RETURNING * INTO job;
+ IF FOUND THEN
+   INSERT INTO public.background_jobs(job_type,payload) VALUES('marketplace.offer_import',jsonb_build_object('id',p_id));
+ ELSE
+   SELECT * INTO job FROM public.catalog_imports WHERE id=p_id AND vendor_id=seller FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF job.input<>p_input THEN RAISE EXCEPTION 'This key was used for a different CSV' USING ERRCODE='TP410'; END IF;
+ END IF;
+ RETURN jsonb_build_object('id',p_id,'state',job.state);
+END $$;
+
+CREATE FUNCTION public.market_run_import(p_id uuid) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE job public.catalog_imports; item jsonb; applied int:=0; index int:=0; failure text;
+BEGIN
+ SELECT * INTO job FROM public.catalog_imports WHERE id=p_id FOR UPDATE;
+ IF NOT FOUND OR job.state<>'queued' THEN RETURN; END IF;
+ BEGIN
+   FOR item IN SELECT value FROM jsonb_array_elements(job.input->'offers') LOOP
+     index:=index+1;
+     IF public.market_offer(job.actor_id,job.organization_id,gen_random_uuid(),item,'catalog-import:'||p_id) IS NULL
+     THEN RAISE EXCEPTION 'Matching variant is no longer eligible' USING ERRCODE='22023'; END IF;
+     applied:=applied+1;
+   END LOOP;
+   UPDATE public.catalog_imports SET state='completed',result=jsonb_build_object('created',applied) WHERE id=p_id;
+ EXCEPTION WHEN insufficient_privilege OR invalid_parameter_value OR unique_violation OR foreign_key_violation
+   OR check_violation OR SQLSTATE 'TP409' THEN
+   GET STACKED DIAGNOSTICS failure = MESSAGE_TEXT;
+   UPDATE public.catalog_imports SET state='failed',result=jsonb_build_object('row',index+1,'message',failure,'created',0) WHERE id=p_id;
+ END;
+END $$;
+
+REVOKE ALL ON FUNCTION public.market_admin_save(uuid,text,uuid,jsonb,text),public.market_media_change(uuid,uuid,uuid,uuid,text,jsonb,text),
+ public.market_wishlist_add(uuid,uuid[]),public.market_recent(uuid,uuid),public.market_begin_import(uuid,uuid,uuid,jsonb),
+ public.market_run_import(uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.market_admin_save(uuid,text,uuid,jsonb,text),public.market_media_change(uuid,uuid,uuid,uuid,text,jsonb,text),
+    public.market_wishlist_add(uuid,uuid[]),public.market_recent(uuid,uuid),public.market_begin_import(uuid,uuid,uuid,jsonb) TO tailorpath_api;
+   GRANT SELECT ON public.catalog_imports TO tailorpath_api;
+ END IF;
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   GRANT EXECUTE ON FUNCTION public.market_run_import(uuid),public.release_expired_inventory_reservations() TO tailorpath_worker;
+   GRANT SELECT ON public.product_media TO tailorpath_worker;
+   GRANT DELETE ON public.product_media,public.search_events TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0015_marketplace_workspaces.sql
+
+-- >>> BEGIN MIGRATION: 0016_marketplace_operational_controls.sql
+CREATE INDEX market_inventory_sync ON public.inventories(vendor_id,updated_at,id);
+CREATE INDEX market_search_event_query_history ON public.search_events(query,created_at DESC) WHERE selected_product_id IS NULL;
+
+-- Reuse the full offer rules for dry-runs. An inner rollback discards all provisional rows and audit records.
+CREATE FUNCTION public.market_validate_import(p_actor uuid,p_org uuid,p_offers jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE item jsonb; index int:=1; failures jsonb:='[]'; failure text;
+BEGIN
+ PERFORM public.market_vendor(p_actor,p_org,'marketplace.offers');
+ IF jsonb_array_length(p_offers)>100 THEN RAISE invalid_parameter_value; END IF;
+ BEGIN
+   FOR item IN SELECT value FROM jsonb_array_elements(p_offers) LOOP
+     index:=index+1;
+     BEGIN
+       IF public.market_offer(p_actor,p_org,gen_random_uuid(),item,'catalog-preview') IS NULL THEN
+         RAISE EXCEPTION 'This variant is no longer eligible' USING ERRCODE='22023';
+       END IF;
+     EXCEPTION WHEN invalid_parameter_value OR unique_violation OR foreign_key_violation OR check_violation OR SQLSTATE 'TP409' THEN
+       GET STACKED DIAGNOSTICS failure = MESSAGE_TEXT;
+       failures:=failures||jsonb_build_array(jsonb_build_object('row',index,'message',failure));
+     END;
+   END LOOP;
+   RAISE EXCEPTION 'Discard CSV preview changes' USING ERRCODE='TP412';
+ EXCEPTION WHEN SQLSTATE 'TP412' THEN RETURN failures;
+ END;
+END $$;
+
+-- Notify the approved workspace owner when sellable stock crosses the alert threshold.
+CREATE FUNCTION public.market_low_stock_notice() RETURNS trigger
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE owner_id uuid; sku_code text;
+BEGIN
+ IF NEW.version=0 OR NEW.sellable_qty>NEW.low_stock_threshold THEN RETURN NULL; END IF;
+ IF TG_OP='UPDATE' AND OLD.version>0 AND OLD.sellable_qty<=OLD.low_stock_threshold THEN RETURN NULL; END IF;
+ SELECT o.owner_user_id,s.code INTO owner_id,sku_code FROM public.vendor_skus s
+ JOIN public.vendors v ON v.id=s.vendor_id AND v.is_active AND v.verification_status='approved'
+ JOIN public.organizations o ON o.id=v.organization_id AND o.is_active AND o.verification_status='approved'
+ JOIN public.profiles p ON p.id=o.owner_user_id AND p.account_status='active'
+ WHERE s.id=NEW.sku_id;
+ IF owner_id IS NOT NULL THEN
+   INSERT INTO public.notifications(user_id,category,title,body,payload) VALUES
+    (owner_id,'system','Low marketplace stock','Check inventory for SKU '||sku_code,
+     jsonb_build_object('inventoryId',NEW.id,'organizationId',
+      (SELECT organization_id FROM public.vendors WHERE id=NEW.vendor_id)));
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER trg_market_low_stock AFTER INSERT OR UPDATE ON public.inventories FOR EACH ROW EXECUTE FUNCTION public.market_low_stock_notice();
+
+CREATE FUNCTION public.market_store_location_guard() RETURNS trigger
+ LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM public.local_stores s
+   JOIN public.vendors v ON v.organization_id=s.organization_id
+   JOIN public.inventory_locations l ON l.vendor_id=v.id AND l.kind='store'
+   WHERE s.id=NEW.store_id AND l.id=NEW.location_id)
+ THEN RAISE EXCEPTION 'Store inventory must belong to the store workspace' USING ERRCODE='22023'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_market_store_location BEFORE INSERT OR UPDATE ON public.store_inventory_locations
+ FOR EACH ROW EXECUTE FUNCTION public.market_store_location_guard();
+
+ALTER TABLE public.local_stores ADD COLUMN category text;
+CREATE FUNCTION public.market_store_save(p_actor uuid,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE org_id uuid:=(p->>'organizationId')::uuid; saved_store uuid; store jsonb;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.organizations o WHERE o.id=org_id AND o.org_type='local_store'
+       AND o.verification_status='approved' AND o.is_active) THEN
+   RAISE EXCEPTION 'Select an approved local-store organization' USING ERRCODE='22023';
+ END IF;
+ IF p_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.local_stores WHERE id=p_id AND organization_id=org_id) THEN RETURN NULL; END IF;
+ INSERT INTO public.local_stores(id,organization_id,store_name,description,category,address_line1,locality,city,state,pin_code,
+    latitude,longitude,photo_urls,verification_status,is_active,supports_click_and_collect,supports_local_delivery)
+ VALUES(COALESCE(p_id,gen_random_uuid()),org_id,p->>'name',p->>'description',p->>'category',p->>'address',
+  p->>'locality',p->>'city',p->>'state',p->>'pin',(p->>'latitude')::numeric,(p->>'longitude')::numeric,
+  ARRAY(SELECT jsonb_array_elements_text(p->'photos')),'approved',(p->>'active')::boolean,false,false)
+ ON CONFLICT(organization_id) DO UPDATE SET (store_name,description,category,address_line1,locality,city,state,pin_code,
+    latitude,longitude,photo_urls,verification_status,is_active)=
+    (EXCLUDED.store_name,EXCLUDED.description,EXCLUDED.category,EXCLUDED.address_line1,EXCLUDED.locality,EXCLUDED.city,
+     EXCLUDED.state,EXCLUDED.pin_code,EXCLUDED.latitude,EXCLUDED.longitude,EXCLUDED.photo_urls,EXCLUDED.verification_status,EXCLUDED.is_active)
+ RETURNING id,to_jsonb(local_stores) INTO saved_store,store;
+ DELETE FROM public.store_operating_hours WHERE store_operating_hours.store_id=saved_store;
+ INSERT INTO public.store_operating_hours(store_id,day_of_week,opens_at,closes_at,is_closed)
+ SELECT saved_store,(h->>'day')::smallint,(h->>'opens')::time,(h->>'closes')::time,(h->>'closed')::boolean
+ FROM jsonb_array_elements(p->'hours') h;
+ DELETE FROM public.store_inventory_locations WHERE store_inventory_locations.store_id=saved_store;
+ INSERT INTO public.store_inventory_locations(store_id,location_id)
+ SELECT saved_store,loc::uuid FROM jsonb_array_elements_text(p->'locations') loc;
+ PERFORM public.identity_audit(p_actor,'marketplace.store.saved','store',saved_store,p_request);
+ RETURN store;
+END $$;
+
+CREATE FUNCTION public.market_vendor_collection(p_actor uuid,p_org uuid,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; saved_collection uuid:=COALESCE(p_id,gen_random_uuid());
+BEGIN
+ seller:=public.market_vendor(p_actor,p_org,'marketplace.offers');
+ IF p_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.product_collections WHERE id=p_id AND vendor_id=seller) THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT 1 FROM jsonb_array_elements_text(p->'products') AS product
+   WHERE NOT EXISTS(SELECT 1 FROM public.market_offers o WHERE o.vendor_id=seller AND o.product_id=product::uuid))
+ THEN RAISE EXCEPTION 'Collections can include only products with an eligible offer from this seller' USING ERRCODE='22023'; END IF;
+ INSERT INTO public.product_collections(id,slug,title,description,active,sort_order,vendor_id)
+ VALUES(saved_collection,p->>'slug',p->>'title',p->>'description',(p->>'active')::boolean,(p->>'sortOrder')::int,seller)
+ ON CONFLICT(id) DO UPDATE SET (slug,title,description,active,sort_order)=
+   (EXCLUDED.slug,EXCLUDED.title,EXCLUDED.description,EXCLUDED.active,EXCLUDED.sort_order)
+ WHERE product_collections.vendor_id=seller;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ DELETE FROM public.collection_items WHERE collection_items.collection_id=saved_collection;
+ INSERT INTO public.collection_items(collection_id,product_id,sort_order)
+ SELECT saved_collection,value::uuid,seq FROM jsonb_array_elements_text(p->'products') WITH ORDINALITY list(value,seq);
+ PERFORM public.identity_audit(p_actor,'marketplace.vendor_collection.saved','collection',saved_collection,p_request);
+ RETURN jsonb_build_object('id',saved_collection);
+END $$;
+
+CREATE FUNCTION public.market_purge_account_history() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ DELETE FROM public.wishlists WHERE user_id=NEW.id;
+ DELETE FROM public.recently_viewed_products WHERE user_id=NEW.id;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER trg_market_purge_history AFTER UPDATE OF account_status ON public.profiles
+ FOR EACH ROW WHEN (NEW.account_status='deleted' AND OLD.account_status IS DISTINCT FROM NEW.account_status)
+ EXECUTE FUNCTION public.market_purge_account_history();
+
+CREATE FUNCTION public.market_record_selection(p_query text,p_product uuid) RETURNS boolean
+ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ WITH recorded AS (
+   INSERT INTO public.search_events(query,result_count,filters,selected_product_id)
+   SELECT e.query,e.result_count,e.filters,p_product FROM public.search_events e
+   WHERE e.query=public.market_normalize(p_query) AND e.selected_product_id IS NULL AND e.created_at>now()-interval '1 hour'
+     AND EXISTS(SELECT 1 FROM public.market_products WHERE id=p_product)
+   ORDER BY e.created_at DESC LIMIT 1 RETURNING id
+ ) SELECT EXISTS(SELECT 1 FROM recorded)
+$$;
+
+CREATE FUNCTION public.market_prune_search_events() RETURNS integer
+ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ WITH removed AS (
+   DELETE FROM public.search_events WHERE id IN
+    (SELECT id FROM public.search_events WHERE created_at<now()-interval '30 days' ORDER BY created_at LIMIT 5000)
+   RETURNING id
+ ) SELECT count(*)::int FROM removed
+$$;
+
+REVOKE ALL ON FUNCTION public.market_validate_import(uuid,uuid,jsonb),public.market_low_stock_notice(),
+ public.market_store_location_guard(),public.market_store_save(uuid,uuid,jsonb,text),
+ public.market_vendor_collection(uuid,uuid,uuid,jsonb,text),public.market_record_selection(text,uuid),public.market_purge_account_history(),public.market_prune_search_events()
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.market_validate_import(uuid,uuid,jsonb),public.market_store_save(uuid,uuid,jsonb,text),
+    public.market_vendor_collection(uuid,uuid,uuid,jsonb,text),public.market_record_selection(text,uuid) TO tailorpath_api;
+ END IF;
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   GRANT EXECUTE ON FUNCTION public.market_prune_search_events() TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0016_marketplace_operational_controls.sql
+
+-- >>> BEGIN MIGRATION: 0017_commerce_cart_and_pricing.sql
+-- Phase 04 reuses the marketplace cart, stock, order and finance identities.
+ALTER TABLE public.carts ADD COLUMN version bigint NOT NULL DEFAULT 0;
+ALTER TABLE public.cart_items ALTER COLUMN quantity TYPE numeric;
+ALTER TABLE public.cart_items ADD COLUMN saved_for_later boolean NOT NULL DEFAULT false,
+ ADD COLUMN last_unit_price_minor bigint,
+ ADD CONSTRAINT commerce_cart_quantity CHECK (scale(quantity)<=6 AND quantity<=1000000000);
+ALTER TABLE public.coupons ADD COLUMN vendor_id uuid REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ ADD COLUMN product_id uuid REFERENCES public.products(id) ON DELETE RESTRICT,
+ ADD COLUMN category_id uuid REFERENCES public.categories(id) ON DELETE RESTRICT,
+ ADD COLUMN minimum_quantity numeric CHECK (minimum_quantity>0 AND scale(minimum_quantity)<=6),
+ ADD COLUMN first_order_only boolean NOT NULL DEFAULT false,
+ ADD COLUMN wholesale_eligible boolean NOT NULL DEFAULT false,
+ ADD COLUMN eligible_user_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE;
+CREATE INDEX commerce_coupon_redemptions_user ON public.coupon_redemptions(coupon_id,user_id);
+
+CREATE TABLE public.commerce_delivery_rates (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ location_id uuid NOT NULL REFERENCES public.inventory_locations(id) ON DELETE RESTRICT,
+ destination_pin char(6) NOT NULL CHECK (destination_pin ~ '^[1-9][0-9]{5}$'),
+ label text NOT NULL CHECK (length(btrim(label)) BETWEEN 1 AND 100),
+ shipping_minor bigint NOT NULL CHECK (shipping_minor BETWEEN 0 AND 99999999),
+ cod_allowed boolean NOT NULL DEFAULT false,
+ cod_limit_minor bigint CHECK (cod_limit_minor>0),
+ active boolean NOT NULL DEFAULT true,
+ UNIQUE(location_id,destination_pin)
+);
+CREATE INDEX commerce_delivery_pin ON public.commerce_delivery_rates(destination_pin,location_id) WHERE active;
+ALTER TABLE public.commerce_delivery_rates ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.commerce_delivery_rates FROM PUBLIC,anon,authenticated;
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('commerce.operations','commerce','Manage marketplace fulfillment and promotions'),
+ ('commerce.finance','commerce','Review commerce payments and refunds'),
+ ('commerce.fulfill','commerce','Fulfill orders assigned to the seller')
+ON CONFLICT(code) DO NOTHING;
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM public.roles r JOIN public.permissions p ON
+   (p.code='commerce.operations' AND r.code IN ('admin','marketplace_ops','super_admin'))
+   OR (p.code='commerce.finance' AND r.code IN ('finance_operator','super_admin'))
+ ON CONFLICT DO NOTHING;
+INSERT INTO public.organization_permissions(member_role,permission_code)
+ VALUES('manager','commerce.fulfill'),('dispatch','commerce.fulfill') ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION public.commerce_begin_command(p_actor uuid,p_scope text,p_key uuid,p_input jsonb)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE existing public.idempotency_keys; fingerprint text:=encode(sha256(convert_to(p_input::text,'UTF8')),'hex');
+BEGIN
+ INSERT INTO public.idempotency_keys(actor_id,scope,idempotency_key,request_hash,expires_at)
+ VALUES(p_actor,p_scope,p_key::text,fingerprint,now()+interval '180 days') ON CONFLICT DO NOTHING;
+ SELECT * INTO existing FROM public.idempotency_keys
+ WHERE actor_id=p_actor AND scope=p_scope AND idempotency_key=p_key::text FOR UPDATE;
+ IF existing.request_hash<>fingerprint THEN
+   RAISE EXCEPTION 'This idempotency key was used with a different request' USING ERRCODE='TP410';
+ END IF;
+ RETURN existing.response_body;
+END $$;
+
+CREATE FUNCTION public.commerce_end_command(p_actor uuid,p_scope text,p_key uuid,p_output jsonb)
+RETURNS jsonb LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ UPDATE public.idempotency_keys SET response_status=200,response_body=p_output
+ WHERE actor_id=p_actor AND scope=p_scope AND idempotency_key=p_key::text RETURNING response_body
+$$;
+
+CREATE FUNCTION public.commerce_offer_price(p_offer uuid,p_qty numeric)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public AS $$
+DECLARE quote jsonb;
+BEGIN
+ quote:=public.market_quote(p_offer,p_qty);
+ RETURN quote;
+EXCEPTION WHEN invalid_parameter_value THEN
+ RETURN NULL;
+END $$;
+
+CREATE FUNCTION public.commerce_cart(p_actor uuid)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('version',COALESCE(c.version,0)::text,'coupon',c.applied_coupon_code,
+  'items',COALESCE((SELECT jsonb_agg(x ORDER BY x.created_at,x.id) FROM (
+    SELECT ci.id,ci.offer_id AS "offerId",ci.quantity::text AS quantity,ci.saved_for_later AS saved,
+     p.id AS "productId",p.title,v.title AS variant,vo.sell_unit AS "sellUnit",e.display_name AS seller,e.id AS "vendorId",
+     ci.last_unit_price_minor::text AS "lastUnitPriceMinor",ci.created_at,card."imageId",
+     live.min_order_qty::text AS minimum,live.max_order_qty::text AS maximum,live.quantity_step::text AS increment,
+     quote.price AS quote,CASE WHEN live.id IS NULL THEN 'unavailable' WHEN quote.price IS NULL THEN 'quantity'
+      WHEN NOT (quote.price->>'inStock')::boolean THEN 'stock' ELSE NULL END AS issue
+    FROM public.cart_items ci JOIN public.vendor_offers vo ON vo.id=ci.offer_id
+    JOIN public.product_variants v ON v.id=vo.variant_id JOIN public.products p ON p.id=v.product_id
+    JOIN public.vendors e ON e.id=vo.vendor_id LEFT JOIN public.market_product_cards card ON card.id=p.id
+    LEFT JOIN public.market_offers live ON live.id=vo.id
+    LEFT JOIN LATERAL (SELECT public.commerce_offer_price(vo.id,ci.quantity) AS price OFFSET 0) quote ON true
+    WHERE ci.cart_id=c.id) x),'[]'))
+ FROM (SELECT p_actor AS actor_id) who LEFT JOIN public.carts c ON c.user_id=who.actor_id
+$$;
+
+CREATE FUNCTION public.commerce_edit_cart(p_actor uuid,p_key uuid,p_action text,p jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c public.carts; item public.cart_items; offer uuid; qty numeric; price jsonb;
+ response jsonb; entry jsonb; issues jsonb:='[]'; old_id uuid; scope text:='commerce.cart';
+BEGIN
+ response:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('action',p_action,'body',p));
+ IF response IS NOT NULL THEN RETURN response; END IF;
+ INSERT INTO public.carts(user_id) VALUES(p_actor) ON CONFLICT(user_id) DO NOTHING;
+ SELECT * INTO c FROM public.carts WHERE user_id=p_actor FOR UPDATE;
+ IF p ? 'version' AND c.version<>(p->>'version')::bigint THEN
+   RAISE EXCEPTION 'Your cart changed. Review the latest quantities before editing.' USING ERRCODE='TP409';
+ END IF;
+ IF p_action IN ('add','merge','reorder') THEN
+   FOR entry IN SELECT value FROM jsonb_array_elements(p->'items') LOOP
+     offer:=(entry->>'offerId')::uuid;
+     qty:=(entry->>'quantity')::numeric;
+     IF qty<=0 OR scale(qty)>6 OR qty>1000000000 THEN RAISE invalid_parameter_value; END IF;
+     SELECT * INTO item FROM public.cart_items WHERE cart_id=c.id AND offer_id=offer;
+     IF item.id IS NOT NULL AND NOT item.saved_for_later THEN qty:=qty+item.quantity; END IF;
+     price:=public.commerce_offer_price(offer,qty);
+     IF price IS NULL OR NOT (price->>'inStock')::boolean
+       OR (item.id IS NULL AND (SELECT count(*) FROM public.cart_items WHERE cart_id=c.id)>=50) THEN
+       IF p_action='add' THEN RAISE EXCEPTION 'This offer or quantity cannot be added to the cart.' USING ERRCODE='TP409'; END IF;
+       issues:=issues||jsonb_build_array(jsonb_build_object('offerId',offer,'reason','Unavailable quantity or cart capacity'));
+       CONTINUE;
+     END IF;
+     IF entry->>'lastUnitPriceMinor' IS NOT NULL AND entry->>'lastUnitPriceMinor'<>price->>'unitPriceMinor' THEN
+       issues:=issues||jsonb_build_array(jsonb_build_object('offerId',offer,'reason','Price changed'));
+     END IF;
+     INSERT INTO public.cart_items(cart_id,offer_id,quantity,last_unit_price_minor)
+     VALUES(c.id,offer,qty,(price->>'unitPriceMinor')::bigint)
+     ON CONFLICT(cart_id,offer_id) DO UPDATE SET quantity=EXCLUDED.quantity,saved_for_later=false,
+      last_unit_price_minor=COALESCE(cart_items.last_unit_price_minor,EXCLUDED.last_unit_price_minor);
+   END LOOP;
+ ELSIF p_action='clear' THEN
+   DELETE FROM public.cart_items WHERE cart_id=c.id AND NOT saved_for_later;
+   UPDATE public.carts SET applied_coupon_code=NULL WHERE id=c.id;
+ ELSIF p_action='coupon' THEN
+   IF p->>'code' IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.coupons WHERE code=p->>'code'
+      AND is_active AND now()>=valid_from AND now()<valid_until AND (eligible_user_id IS NULL OR eligible_user_id=p_actor))
+   THEN RAISE EXCEPTION 'This coupon is unavailable.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.carts SET applied_coupon_code=p->>'code' WHERE id=c.id;
+ ELSIF p_action IN ('update','remove') THEN
+   SELECT * INTO item FROM public.cart_items WHERE id=(p->>'id')::uuid AND cart_id=c.id;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Cart item was not found.' USING ERRCODE='TP404'; END IF;
+   IF p_action='remove' THEN
+      DELETE FROM public.cart_items WHERE id=item.id;
+   ELSE
+      qty:=COALESCE((p->>'quantity')::numeric,item.quantity);
+      offer:=COALESCE((p->>'offerId')::uuid,item.offer_id);
+      IF (p ? 'quantity' OR p ? 'offerId' OR p->>'saved'='false') THEN
+        price:=public.commerce_offer_price(offer,qty);
+        IF price IS NULL OR NOT (price->>'inStock')::boolean THEN
+           RAISE EXCEPTION 'This offer or quantity is no longer available.' USING ERRCODE='TP409';
+        END IF;
+      END IF;
+      UPDATE public.cart_items SET quantity=qty,offer_id=offer,
+       saved_for_later=COALESCE((p->>'saved')::boolean,item.saved_for_later),
+       last_unit_price_minor=CASE WHEN offer<>item.offer_id THEN (price->>'unitPriceMinor')::bigint ELSE item.last_unit_price_minor END
+      WHERE id=item.id;
+   END IF;
+ ELSE RAISE invalid_parameter_value; END IF;
+ UPDATE public.carts SET version=version+1 WHERE id=c.id;
+ response:=public.commerce_cart(p_actor)||jsonb_build_object('mergeIssues',issues);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,response);
+END $$;
+REVOKE ALL ON FUNCTION public.commerce_begin_command(uuid,text,uuid,jsonb),public.commerce_end_command(uuid,text,uuid,jsonb),
+ public.commerce_offer_price(uuid,numeric),public.commerce_cart(uuid),public.commerce_edit_cart(uuid,uuid,text,jsonb)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_cart(uuid),public.commerce_edit_cart(uuid,uuid,text,jsonb) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0017_commerce_cart_and_pricing.sql
+
+-- >>> BEGIN MIGRATION: 0018_commerce_checkout.sql
+ALTER TABLE public.coupons DROP CONSTRAINT coupons_discount_type_check;
+ALTER TABLE public.coupons ADD CHECK(discount_type IN ('percentage_bps','flat_minor','free_shipping'));
+ALTER TABLE public.commerce_delivery_rates ADD COLUMN shipping_tax_bps integer NOT NULL DEFAULT 0 CHECK(shipping_tax_bps BETWEEN 0 AND 2800);
+ALTER TABLE public.commerce_delivery_rates ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
+CREATE TRIGGER trg_commerce_delivery_updated BEFORE UPDATE ON public.commerce_delivery_rates
+ FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+CREATE TABLE public.checkout_sessions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), customer_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+ cart_id uuid NOT NULL REFERENCES public.carts(id) ON DELETE RESTRICT, cart_version bigint NOT NULL,
+ address_id uuid REFERENCES public.addresses(id) ON DELETE SET NULL,
+ quote jsonb NOT NULL, quote_token text NOT NULL, expires_at timestamptz NOT NULL,
+ state text NOT NULL DEFAULT 'quoted' CHECK(state IN ('quoted','awaiting_payment','confirmed','expired','reconciliation')),
+ created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX commerce_one_pending_payment ON public.checkout_sessions(customer_id) WHERE state='awaiting_payment';
+CREATE INDEX commerce_checkout_expiry ON public.checkout_sessions(expires_at,id) WHERE state='awaiting_payment';
+CREATE INDEX commerce_checkout_customer ON public.checkout_sessions(customer_id,created_at DESC,id DESC);
+CREATE TRIGGER trg_commerce_checkout_updated BEFORE UPDATE ON public.checkout_sessions
+ FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+ALTER TABLE public.orders ADD COLUMN checkout_session_id uuid UNIQUE REFERENCES public.checkout_sessions(id) ON DELETE RESTRICT,
+ ADD COLUMN refunded_minor bigint NOT NULL DEFAULT 0 CHECK(refunded_minor BETWEEN 0 AND total_minor);
+ALTER TABLE public.orders DROP CONSTRAINT orders_status_check;
+ALTER TABLE public.orders ADD CHECK(status IN ('pending_payment','confirmed','processing','packed','shipped','partially_fulfilled',
+ 'delivered','delivery_failed','cancelled','return_requested','exception'));
+ALTER TABLE public.vendor_orders DROP CONSTRAINT vendor_orders_status_check;
+ALTER TABLE public.vendor_orders ADD CHECK(status IN ('pending_payment','confirmed','processing','packed','ready_for_pickup',
+ 'shipped','out_for_delivery','delivered','delivery_failed','cancelled','return_requested','returned_to_origin','exception'));
+ALTER TABLE public.vendor_orders ADD COLUMN discount_minor bigint NOT NULL DEFAULT 0 CHECK(discount_minor>=0),
+ ADD COLUMN delivery_snapshot jsonb NOT NULL DEFAULT '{}',
+ ADD COLUMN package_snapshot jsonb, ADD COLUMN delivered_at timestamptz;
+ALTER TABLE public.order_items ALTER COLUMN quantity TYPE numeric;
+ALTER TABLE public.order_items ADD COLUMN commerce_snapshot jsonb,
+ ADD COLUMN inventory_id uuid REFERENCES public.inventories(id) ON DELETE RESTRICT,
+ ADD COLUMN stock_quantity numeric CHECK(stock_quantity>0),
+ ADD COLUMN cancelled_at timestamptz;
+CREATE INDEX commerce_order_items_order ON public.order_items(order_id,id);
+CREATE INDEX commerce_order_timeline ON public.order_status_history(order_id,created_at,id);
+CREATE FUNCTION public.commerce_immutable_order_item() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF OLD.commerce_snapshot IS NOT NULL AND (to_jsonb(NEW)-'cancelled_at') IS DISTINCT FROM (to_jsonb(OLD)-'cancelled_at')
+ THEN RAISE EXCEPTION 'Commerce order snapshots are immutable' USING ERRCODE='42501'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_commerce_order_item_snapshot BEFORE UPDATE ON public.order_items
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_immutable_order_item();
+
+ALTER TABLE public.inventory_reservations ADD COLUMN checkout_session_id uuid REFERENCES public.checkout_sessions(id) ON DELETE RESTRICT;
+CREATE INDEX commerce_reservation_order ON public.inventory_reservations(order_id,id);
+CREATE TABLE public.commerce_coupon_holds (
+ checkout_id uuid PRIMARY KEY REFERENCES public.checkout_sessions(id) ON DELETE RESTRICT,
+ coupon_id uuid NOT NULL REFERENCES public.coupons(id) ON DELETE RESTRICT,
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT, discount_minor bigint NOT NULL CHECK(discount_minor>=0),
+ state text NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','redeemed','released'))
+);
+CREATE INDEX commerce_coupon_hold_limit ON public.commerce_coupon_holds(coupon_id,user_id) WHERE state='reserved';
+
+ALTER TABLE public.payments ADD COLUMN intent_state text CHECK(intent_state IN ('queued','creating','ready','exception')),
+ ADD COLUMN intent_started_at timestamptz;
+CREATE UNIQUE INDEX commerce_payment_provider_capture ON public.payments(provider,provider_payment_id)
+ WHERE source_domain='product_order' AND intent_state IS NOT NULL AND provider_payment_id IS NOT NULL;
+CREATE UNIQUE INDEX commerce_payment_provider_intent ON public.payments(provider,provider_order_id)
+ WHERE source_domain='product_order' AND intent_state IS NOT NULL AND provider_order_id IS NOT NULL;
+
+CREATE FUNCTION public.commerce_price_checkout(p_user uuid,p_cart uuid,p_address uuid,p_coupon text,p_selected uuid[] DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public AS $$
+DECLARE address public.addresses; coupon public.coupons; lines jsonb; destination jsonb; result jsonb;
+BEGIN
+ SELECT * INTO address FROM public.addresses WHERE id=p_address AND user_id=p_user AND deleted_at IS NULL;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current delivery address.' USING ERRCODE='TP404'; END IF;
+ destination:=jsonb_build_object('recipient',address.recipient_name,'phone',address.phone_e164,'line1',address.line1,
+   'line2',address.line2,'locality',address.locality,'city',address.city,'state',address.state,'pin',address.pin_code,'country',address.country_code);
+ IF p_coupon IS NOT NULL THEN
+   SELECT * INTO coupon FROM public.coupons c WHERE c.code=p_coupon AND c.is_active AND now()>=c.valid_from AND now()<c.valid_until
+    AND (c.eligible_user_id IS NULL OR c.eligible_user_id=p_user);
+   IF NOT FOUND OR (coupon.first_order_only AND EXISTS(SELECT 1 FROM public.orders WHERE user_id=p_user
+      AND status NOT IN ('pending_payment','cancelled','exception'))) THEN
+       RAISE EXCEPTION 'The selected coupon is unavailable.' USING ERRCODE='TP409';
+   END IF;
+ END IF;
+
+ SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.offer_id) INTO lines FROM (
+ SELECT ci.id AS line_id,vo.id AS offer_id,vo.vendor_id,vo.sku_id,vo.variant_id,v.title AS variant,
+   p.id AS product_id,p.category_id,p.title,vo.seller_sku AS sku,vo.fulfillment_method,
+   e.display_name AS seller,e.organization_id,ci.quantity,vo.sell_unit,v.inventory_unit,
+   vo.is_wholesale,vo.cod_eligible,p.gst_rate_bps,p.hsn_code,
+   CASE WHEN p.is_returnable THEN p.return_window_days ELSE 0 END AS return_days,
+   vo.return_terms,COALESCE(vo.warranty_terms,p.warranty) AS warranty,
+   q.price->>'unitPriceMinor' AS unit_price,q.price->>'inventoryQuantity' AS stock_quantity,q.price->>'subtotalMinor' AS gross
+ FROM public.cart_items ci JOIN public.vendor_offers vo ON vo.id=ci.offer_id
+ JOIN public.product_variants v ON v.id=vo.variant_id JOIN public.products p ON p.id=v.product_id
+ JOIN public.vendors e ON e.id=vo.vendor_id
+ LEFT JOIN LATERAL(SELECT public.commerce_offer_price(vo.id,ci.quantity) AS price OFFSET 0) q ON true
+ WHERE ci.cart_id=p_cart AND NOT ci.saved_for_later AND (p_selected IS NULL OR ci.id=ANY(p_selected))
+ ) raw;
+ IF lines IS NULL OR (p_selected IS NOT NULL AND cardinality(p_selected)<>jsonb_array_length(lines)) THEN
+   RAISE EXCEPTION 'Select available items from your cart.' USING ERRCODE='TP409';
+ END IF;
+ IF EXISTS(SELECT 1 FROM jsonb_array_elements(lines) l WHERE l->>'gross' IS NULL OR (l->>'gross')::numeric<=0) THEN
+   RAISE EXCEPTION 'An offer or quantity has changed. Review your cart.' USING ERRCODE='TP409';
+ END IF;
+
+ WITH items AS MATERIALIZED (
+   SELECT l.*, l.gross::bigint AS inclusive, l.stock_quantity::numeric AS stock,
+    (coupon.id IS NOT NULL AND (coupon.vendor_id IS NULL OR coupon.vendor_id=l.vendor_id)
+     AND (coupon.product_id IS NULL OR coupon.product_id=l.product_id)
+     AND (coupon.category_id IS NULL OR EXISTS(SELECT 1 FROM public.market_categories c
+           WHERE c.id=l.category_id AND coupon.category_id=ANY(c.path_ids)))
+     AND (coupon.wholesale_eligible OR NOT l.is_wholesale)) AS eligible
+   FROM jsonb_to_recordset(lines) AS l(line_id uuid,offer_id uuid,vendor_id uuid,sku_id uuid,variant_id uuid,variant text,
+     product_id uuid,category_id uuid,title text,sku text,fulfillment_method text,seller text,organization_id uuid,quantity numeric,
+     sell_unit text,inventory_unit text,is_wholesale boolean,cod_eligible boolean,gst_rate_bps int,hsn_code text,
+     return_days int,return_terms text,warranty text,unit_price text,stock_quantity text,gross text)
+ ), required AS (
+   SELECT vendor_id,sku_id,sum(stock) AS quantity FROM items GROUP BY vendor_id,sku_id
+ ), vendors AS (
+   SELECT vendor_id, bool_and(cod_eligible) AS can_cod,bool_and(eligible) AS all_eligible,
+     sum(inclusive)::bigint AS gross FROM items GROUP BY vendor_id
+ ), delivery AS MATERIALIZED (
+   SELECT v.vendor_id,v.all_eligible,v.can_cod,v.gross,rate.id AS rate_id,rate.location_id,rate.label,
+    rate.shipping_minor,rate.shipping_tax_bps,rate.cod_allowed,rate.cod_limit_minor
+   FROM vendors v LEFT JOIN LATERAL(
+     SELECT r.* FROM public.commerce_delivery_rates r JOIN public.inventory_locations loc ON loc.id=r.location_id
+       AND loc.vendor_id=v.vendor_id AND loc.is_active
+     WHERE r.active AND r.destination_pin=address.pin_code
+       AND NOT EXISTS(SELECT 1 FROM items x WHERE x.vendor_id=v.vendor_id AND x.fulfillment_method='pickup')
+       AND NOT EXISTS(SELECT 1 FROM required n LEFT JOIN public.inventories i ON i.location_id=loc.id AND i.sku_id=n.sku_id
+         WHERE n.vendor_id=v.vendor_id AND COALESCE(i.sellable_qty,0)<n.quantity)
+     ORDER BY r.shipping_minor,r.id LIMIT 1
+   ) rate ON true
+ ), totals AS (
+   SELECT SUM(inclusive)::bigint AS subtotal,COALESCE(SUM(inclusive) FILTER(WHERE eligible),0)::bigint AS eligible_gross,
+    COALESCE(SUM(quantity) FILTER(WHERE eligible),0) AS eligible_qty FROM items
+ ), discount AS (
+   SELECT *, CASE WHEN coupon.id IS NULL THEN 0 WHEN coupon.discount_type='free_shipping' THEN 0
+      ELSE LEAST(eligible_gross,COALESCE(coupon.max_discount_minor,eligible_gross),
+       CASE WHEN coupon.discount_type='flat_minor' THEN coupon.discount_value
+         ELSE round(eligible_gross::numeric*LEAST(coupon.discount_value,10000)/10000)::bigint END) END AS coupon_discount
+   FROM totals
+ ), allocation_base AS (
+   SELECT i.*,d.rate_id,d.location_id,d.label,d.shipping_tax_bps,
+    COALESCE(d.shipping_minor,0) AS base_shipping,
+    CASE WHEN coupon.discount_type='free_shipping' AND d.all_eligible THEN 0 ELSE COALESCE(d.shipping_minor,0) END AS shipping,
+    d.can_cod AND d.cod_allowed AND (d.cod_limit_minor IS NULL OR d.gross+d.shipping_minor<=d.cod_limit_minor) AS can_cod,
+    SUM(i.inclusive) OVER (PARTITION BY i.vendor_id ORDER BY i.offer_id) AS vendor_running,
+    SUM(CASE WHEN i.eligible THEN i.inclusive ELSE 0 END) OVER(ORDER BY i.offer_id) AS coupon_running,
+    d.gross AS vendor_gross,dc.coupon_discount,dc.eligible_gross
+   FROM items i JOIN delivery d USING(vendor_id) CROSS JOIN discount dc
+ ), allocated AS (
+   SELECT *,
+    CASE WHEN eligible AND eligible_gross>0 THEN
+      (floor(coupon_discount*coupon_running/eligible_gross)-floor(coupon_discount*(coupon_running-inclusive)/eligible_gross))::bigint
+      ELSE 0 END AS discount_minor,
+    (floor(shipping*vendor_running/vendor_gross)-floor(shipping*(vendor_running-inclusive)/vendor_gross))::bigint AS shipping_minor
+   FROM allocation_base
+ ), final_lines AS (
+   SELECT a.*,inv.id AS inventory_id,
+    round((inclusive-discount_minor)::numeric*gst_rate_bps/(10000+gst_rate_bps))::bigint+
+    round(shipping_minor::numeric*shipping_tax_bps/(10000+shipping_tax_bps))::bigint AS tax_minor
+   FROM allocated a LEFT JOIN public.inventories inv ON inv.location_id=a.location_id AND inv.sku_id=a.sku_id
+ )
+ SELECT jsonb_build_object(
+   'address',destination,'couponId',coupon.id,'couponCode',coupon.code,'subtotalMinor',dc.subtotal::text,
+   'discountMinor',dc.coupon_discount::text,'shippingMinor',SUM(f.shipping_minor)::text,'taxMinor',SUM(f.tax_minor)::text,
+   'totalMinor',SUM(f.inclusive-f.discount_minor+f.shipping_minor)::text,'currency','INR',
+   'canCod',COALESCE(bool_and(f.can_cod),false),'serviceable',bool_and(f.rate_id IS NOT NULL),
+   'couponValid',coupon.id IS NULL OR (dc.eligible_gross>=coupon.min_order_minor AND dc.eligible_gross>0
+      AND (coupon.minimum_quantity IS NULL OR dc.eligible_qty>=coupon.minimum_quantity)
+      AND (coupon.discount_type<>'free_shipping' OR EXISTS(SELECT 1 FROM delivery WHERE all_eligible AND shipping_minor>0))),
+   'couponBenefitMinor',(dc.coupon_discount+COALESCE((SELECT sum(shipping_minor) FROM delivery
+       WHERE coupon.discount_type='free_shipping' AND all_eligible),0))::text,
+   'lines',jsonb_agg((to_jsonb(f)-'coupon_running'-'vendor_running'-'eligible_gross'-'coupon_discount'-'vendor_gross'-'stock'
+       -'base_shipping'-'shipping'-'eligible'-'gross'-'tax_minor'-'shipping_minor'-'discount_minor'-'inclusive')
+      ||jsonb_build_object('subtotalMinor',f.inclusive::text,'discountMinor',f.discount_minor::text,'shippingMinor',f.shipping_minor::text,
+        'taxMinor',f.tax_minor::text,'taxableMinor',(f.inclusive-f.discount_minor+f.shipping_minor-f.tax_minor)::text,
+        'totalMinor',(f.inclusive-f.discount_minor+f.shipping_minor)::text) ORDER BY f.offer_id))
+ INTO result FROM final_lines f CROSS JOIN discount dc GROUP BY dc.subtotal,dc.coupon_discount,dc.eligible_gross,dc.eligible_qty;
+
+ IF NOT (result->>'serviceable')::boolean THEN
+   RAISE EXCEPTION 'No configured delivery option can supply the selected quantities at this PIN.' USING ERRCODE='TP413';
+ END IF;
+ IF NOT (result->>'couponValid')::boolean THEN
+   RAISE EXCEPTION 'The cart does not meet the coupon conditions.' USING ERRCODE='TP409';
+ END IF;
+ IF (result->>'totalMinor')::numeric<=0 OR (result->>'totalMinor')::numeric>999999999999
+ THEN RAISE EXCEPTION 'This order amount is outside supported checkout limits.' USING ERRCODE='TP409'; END IF;
+ RETURN (result-'couponValid'-'serviceable')||jsonb_build_object('selected',to_jsonb(p_selected));
+END $$;
+
+CREATE FUNCTION public.commerce_checkout_state(p_user uuid,p_id uuid) RETURNS jsonb
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('id',s.id,'state',CASE WHEN s.expires_at<=now() AND s.state='quoted' THEN 'expired' ELSE s.state END,
+  'quote',jsonb_set(s.quote,'{lines}',COALESCE((SELECT jsonb_agg(l-'organization_id'-'inventory_id'-'location_id'-'sku_id'-'sku'-'rate_id'-'can_cod'-'cod_eligible')
+   FROM jsonb_array_elements(s.quote->'lines') l),'[]')),'quoteToken',s.quote_token,'expiresAt',s.expires_at,'orderId',o.id,'orderNumber',o.order_number,
+  'payment',(SELECT jsonb_build_object('id',p.id,'status',p.status,'provider',p.provider,'intentState',p.intent_state,
+               'providerOrderId',p.provider_order_id) FROM public.payments p WHERE p.source_domain='product_order' AND p.source_id=o.id
+             ORDER BY p.created_at,p.id LIMIT 1))
+ FROM public.checkout_sessions s LEFT JOIN public.orders o ON o.checkout_session_id=s.id
+ WHERE s.id=p_id AND s.customer_id=p_user
+$$;
+
+CREATE FUNCTION public.commerce_create_checkout(p_user uuid,p_key uuid,p_address uuid,p_selected uuid[])
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c public.carts; result jsonb; snapshot jsonb; session_id uuid; scope text:='commerce.checkout.create';
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('address',p_address,'selected',p_selected));
+ IF result IS NOT NULL THEN RETURN public.commerce_checkout_state(p_user,(result->>'id')::uuid); END IF;
+ SELECT * INTO c FROM public.carts WHERE user_id=p_user FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Your cart is empty.' USING ERRCODE='TP409'; END IF;
+ snapshot:=public.commerce_price_checkout(p_user,c.id,p_address,c.applied_coupon_code,p_selected);
+ INSERT INTO public.checkout_sessions(customer_id,cart_id,cart_version,address_id,quote,quote_token,expires_at)
+ VALUES(p_user,c.id,c.version,p_address,snapshot,encode(sha256(convert_to(snapshot::text,'UTF8')),'hex'),
+   now()+interval '15 minutes') RETURNING id INTO session_id;
+ result:=public.commerce_checkout_state(p_user,session_id);
+ RETURN public.commerce_end_command(p_user,scope,p_key,result);
+END $$;
+
+CREATE FUNCTION public.commerce_coupon_reserve(p_user uuid,p_checkout uuid,p_quote jsonb) RETURNS void
+ LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE c public.coupons; used_total integer; used_customer integer;
+BEGIN
+ IF p_quote->>'couponId' IS NULL THEN RETURN; END IF;
+ SELECT * INTO c FROM public.coupons WHERE id=(p_quote->>'couponId')::uuid FOR UPDATE;
+ IF NOT FOUND OR NOT c.is_active OR now()<c.valid_from OR now()>=c.valid_until THEN
+   RAISE EXCEPTION 'This coupon is no longer valid.' USING ERRCODE='TP409';
+ END IF;
+ SELECT count(*)::int,count(*) FILTER(WHERE use.user_id=p_user)::int INTO used_total,used_customer FROM (
+   SELECT user_id FROM public.coupon_redemptions WHERE coupon_id=c.id
+   UNION ALL SELECT user_id FROM public.commerce_coupon_holds WHERE coupon_id=c.id AND state='reserved'
+ ) use;
+ IF used_total>=c.usage_limit_total OR used_customer>=c.usage_limit_per_user THEN
+   RAISE EXCEPTION 'The coupon usage limit has been reached.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.commerce_coupon_holds(checkout_id,coupon_id,user_id,discount_minor)
+ VALUES(p_checkout,c.id,p_user,(p_quote->>'couponBenefitMinor')::bigint);
+END $$;
+
+CREATE FUNCTION public.commerce_record_movement(p_id uuid,p_kind text,p_delta numeric,p_order uuid,p_actor uuid) RETURNS void
+ LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.inventory_movements(inventory_id,movement_type,delta_qty,reference_type,reference_id,actor_id,balance_after)
+ SELECT id,p_kind,p_delta,'order',p_order,p_actor,
+   jsonb_build_object('physical',available_qty::text,'reserved',reserved_qty::text,'damaged',damaged_qty::text,'sellable',sellable_qty::text,'version',version)
+ FROM public.inventories WHERE id=p_id
+$$;
+
+CREATE FUNCTION public.commerce_confirm_checkout(p_user uuid,p_id uuid,p_key uuid,p_token text,p_method text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE checkout public.checkout_sessions; cart public.carts; snapshot jsonb; result jsonb; order_id_value uuid;
+ scope text:='commerce.checkout.confirm'; line jsonb; needs record; child uuid; payment uuid; deadline timestamptz;
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('checkout',p_id,'token',p_token,'method',p_method));
+ IF result IS NOT NULL THEN RETURN public.commerce_checkout_state(p_user,p_id); END IF;
+ SELECT * INTO checkout FROM public.checkout_sessions WHERE id=p_id AND customer_id=p_user FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF checkout.state IN ('awaiting_payment','confirmed') THEN
+   IF NOT EXISTS(SELECT 1 FROM public.orders o WHERE o.checkout_session_id=p_id AND o.payment_method=p_method)
+   THEN RAISE EXCEPTION 'This checkout uses a different payment method.' USING ERRCODE='TP409'; END IF;
+   RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_checkout_state(p_user,p_id));
+ END IF;
+ IF p_method NOT IN ('online','cod') OR checkout.state<>'quoted' OR checkout.expires_at<=clock_timestamp()
+    OR checkout.quote_token<>p_token
+ THEN RAISE EXCEPTION 'Refresh and confirm your checkout quote again.' USING ERRCODE='TP409'; END IF;
+
+ SELECT * INTO cart FROM public.carts WHERE id=checkout.cart_id AND user_id=p_user FOR UPDATE;
+ IF cart.version<>checkout.cart_version OR checkout.address_id IS NULL
+  OR EXISTS(SELECT 1 FROM public.checkout_sessions WHERE customer_id=p_user AND state='awaiting_payment')
+ THEN RAISE EXCEPTION 'The cart changed or another payment is pending.' USING ERRCODE='TP409'; END IF;
+ -- Freeze offer data before the final comparison. Inventory writes acquire balance locks in location order.
+ PERFORM 1 FROM public.vendor_offers o WHERE o.id IN
+  (SELECT (l->>'offer_id')::uuid FROM jsonb_array_elements(checkout.quote->'lines') l) ORDER BY o.id FOR SHARE;
+ snapshot:=public.commerce_price_checkout(p_user,cart.id,checkout.address_id,cart.applied_coupon_code,
+   CASE WHEN jsonb_typeof(checkout.quote->'selected')='array' THEN
+     ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(checkout.quote->'selected')) ELSE NULL END);
+ IF snapshot IS DISTINCT FROM checkout.quote THEN
+   RAISE EXCEPTION 'Pricing, available delivery or address changed. Review a new quote.' USING ERRCODE='TP409';
+ END IF;
+ IF p_method='cod' AND NOT (snapshot->>'canCod')::boolean THEN
+   RAISE EXCEPTION 'Cash on delivery is unavailable for this order.' USING ERRCODE='TP409';
+ END IF;
+ IF (snapshot->>'totalMinor')::bigint<=0 THEN
+   RAISE EXCEPTION 'Zero-total marketplace orders require an independently approved payment arrangement.' USING ERRCODE='TP409';
+ END IF;
+ IF p_method='online' AND (snapshot->>'totalMinor')::bigint>9007199254740991 THEN
+   RAISE EXCEPTION 'This order exceeds the payment interoperability limit.' USING ERRCODE='TP409';
+ END IF;
+ PERFORM public.commerce_coupon_reserve(p_user,p_id,snapshot);
+ PERFORM 1 FROM public.inventories i WHERE i.id IN
+   (SELECT (l->>'inventory_id')::uuid FROM jsonb_array_elements(snapshot->'lines') l)
+ ORDER BY i.location_id,i.id FOR UPDATE;
+
+ deadline:=clock_timestamp()+interval '15 minutes';
+ INSERT INTO public.orders(user_id,checkout_session_id,status,payment_method,subtotal_minor,discount_minor,shipping_minor,
+    tax_minor,total_minor,coupon_code,shipping_address_snapshot,placed_at)
+ VALUES(p_user,p_id,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,p_method,
+   (snapshot->>'subtotalMinor')::bigint,(snapshot->>'discountMinor')::bigint,(snapshot->>'shippingMinor')::bigint,
+   (snapshot->>'taxMinor')::bigint,(snapshot->>'totalMinor')::bigint,snapshot->>'couponCode',snapshot->'address',
+   CASE WHEN p_method='cod' THEN now() END) RETURNING id INTO order_id_value;
+
+ FOR needs IN SELECT (l->>'inventory_id')::uuid AS stock_id,SUM((l->>'stock_quantity')::numeric) AS quantity
+   FROM jsonb_array_elements(snapshot->'lines') l GROUP BY 1 ORDER BY 1
+ LOOP
+   UPDATE public.inventories i SET reserved_qty=i.reserved_qty+needs.quantity,version=i.version+1
+    WHERE i.id=needs.stock_id AND i.sellable_qty>=needs.quantity;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Stock changed while preparing this order.' USING ERRCODE='TP411'; END IF;
+   INSERT INTO public.inventory_reservations(inventory_id,order_id,checkout_session_id,quantity,expires_at,status)
+    VALUES(needs.stock_id,order_id_value,p_id,needs.quantity,deadline,'active');
+   PERFORM public.commerce_record_movement(needs.stock_id,'reserve',-needs.quantity,order_id_value,p_user);
+ END LOOP;
+
+ INSERT INTO public.vendor_orders(order_id,vendor_id,status,subtotal_minor,discount_minor,shipping_minor,tax_minor,total_minor,delivery_snapshot)
+ SELECT order_id_value,(l->>'vendor_id')::uuid,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,
+   SUM((l->>'subtotalMinor')::bigint),SUM((l->>'discountMinor')::bigint),SUM((l->>'shippingMinor')::bigint),
+   SUM((l->>'taxMinor')::bigint),SUM((l->>'totalMinor')::bigint),
+   jsonb_build_object('rateId',l->>'rate_id','locationId',l->>'location_id','label',l->>'label','seller',l->>'seller')
+ FROM jsonb_array_elements(snapshot->'lines') l GROUP BY l->>'vendor_id',l->>'rate_id',l->>'location_id',l->>'label',l->>'seller';
+ FOR line IN SELECT value FROM jsonb_array_elements(snapshot->'lines') LOOP
+   SELECT id INTO child FROM public.vendor_orders WHERE order_id=order_id_value AND vendor_id=(line->>'vendor_id')::uuid;
+   INSERT INTO public.order_items(order_id,vendor_order_id,offer_id,variant_id,title_snapshot,sku_snapshot,quantity,unit_price_minor,
+      tax_rate_bps,tax_minor,line_total_minor,commerce_snapshot,inventory_id,stock_quantity)
+   VALUES(order_id_value,child,(line->>'offer_id')::uuid,(line->>'variant_id')::uuid,line->>'title',line->>'sku',
+    (line->>'quantity')::numeric,(line->>'unit_price')::bigint,(line->>'gst_rate_bps')::int,(line->>'taxMinor')::bigint,
+    (line->>'totalMinor')::bigint,line,(line->>'inventory_id')::uuid,(line->>'stock_quantity')::numeric);
+ END LOOP;
+ INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,amount_minor,status,intent_state)
+ VALUES(p_user,'product_order',order_id_value,CASE WHEN p_method='cod' THEN 'cash_on_delivery' ELSE 'razorpay' END,
+    (snapshot->>'totalMinor')::bigint,CASE WHEN p_method='cod' THEN 'pending' ELSE 'created' END,
+    CASE WHEN p_method='cod' THEN NULL ELSE 'queued' END) RETURNING id INTO payment;
+ UPDATE public.checkout_sessions SET state=CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'awaiting_payment' END,
+  expires_at=deadline WHERE id=p_id;
+ INSERT INTO public.order_status_history(order_id,to_status,actor_id)
+ VALUES(order_id_value,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,p_user);
+ IF p_method='online' THEN
+   INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.payment_intent',jsonb_build_object('paymentId',payment));
+   INSERT INTO public.background_jobs(job_type,payload,run_after) VALUES('commerce.expire',jsonb_build_object('checkoutId',p_id),deadline);
+ ELSE
+   INSERT INTO public.coupon_redemptions(coupon_id,user_id,order_id,discount_applied_minor)
+    SELECT coupon_id,p_user,order_id_value,discount_minor FROM public.commerce_coupon_holds WHERE checkout_id=p_id;
+   UPDATE public.commerce_coupon_holds SET state='redeemed' WHERE checkout_id=p_id;
+   DELETE FROM public.cart_items ci WHERE ci.cart_id=cart.id AND ci.id IN
+      (SELECT (l->>'line_id')::uuid FROM jsonb_array_elements(snapshot->'lines') l);
+   UPDATE public.carts SET version=version+1,applied_coupon_code=NULL WHERE id=cart.id;
+   PERFORM public.commerce_notify_order(order_id_value,'commerce.order.confirmed','Order confirmed','Payment is due on delivery.');
+ END IF;
+ RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_checkout_state(p_user,p_id));
+END $$;
+
+-- The legacy sweeper remains available to pre-Phase 04 order allocations. New holds lock the checkout.
+CREATE OR REPLACE FUNCTION public.release_expired_inventory_reservations() RETURNS integer
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r record; released int:=0;
+BEGIN
+ FOR r IN SELECT id,inventory_id,order_id,quantity FROM public.inventory_reservations
+   WHERE status='active' AND checkout_session_id IS NULL AND expires_at<now() FOR UPDATE SKIP LOCKED
+ LOOP
+   UPDATE public.inventories SET reserved_qty=GREATEST(0,reserved_qty-r.quantity),version=version+1 WHERE id=r.inventory_id;
+   UPDATE public.inventory_reservations SET status='expired' WHERE id=r.id;
+   PERFORM public.commerce_record_movement(r.inventory_id,'release',r.quantity,r.order_id,NULL);
+   released:=released+1;
+ END LOOP;
+ RETURN released;
+END $$;
+ALTER TABLE public.checkout_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_coupon_holds ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.checkout_sessions,public.commerce_coupon_holds,public.cart_items,public.carts FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.commerce_price_checkout(uuid,uuid,uuid,text,uuid[]),public.commerce_checkout_state(uuid,uuid),
+ public.commerce_create_checkout(uuid,uuid,uuid,uuid[]),public.commerce_coupon_reserve(uuid,uuid,jsonb),
+ public.commerce_record_movement(uuid,text,numeric,uuid,uuid),public.commerce_confirm_checkout(uuid,uuid,uuid,text,text)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_checkout_state(uuid,uuid),public.commerce_create_checkout(uuid,uuid,uuid,uuid[]),
+   public.commerce_confirm_checkout(uuid,uuid,uuid,text,text) TO tailorpath_api;
+  GRANT SELECT ON public.checkout_sessions TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0018_commerce_checkout.sql
+
+-- >>> BEGIN MIGRATION: 0019_commerce_payments_and_fulfillment.sql
+CREATE TABLE public.commerce_captures (
+ provider_payment_id text PRIMARY KEY, payment_id uuid NOT NULL UNIQUE REFERENCES public.payments(id) ON DELETE RESTRICT,
+ provider_order_id text NOT NULL, order_id uuid NOT NULL REFERENCES public.orders(id) ON DELETE RESTRICT,
+ applied boolean NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX commerce_one_applied_capture ON public.commerce_captures(order_id) WHERE applied;
+CREATE TABLE public.commerce_ledger_transactions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), kind text NOT NULL CHECK(kind IN ('capture','refund','commission','settlement')),
+ reference_id uuid NOT NULL, currency char(3) NOT NULL DEFAULT 'INR', created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(kind,reference_id)
+);
+ALTER TABLE public.payment_webhook_events ADD COLUMN payload_sha256 text;
+ALTER TABLE public.payment_reconciliation_records ADD COLUMN exception_key text UNIQUE,
+ ADD COLUMN resolved_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL, ADD COLUMN resolved_at timestamptz;
+ALTER TABLE public.refunds ADD COLUMN commerce_key text UNIQUE,
+ ADD COLUMN order_item_id uuid REFERENCES public.order_items(id) ON DELETE RESTRICT,
+ ADD COLUMN requested_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX commerce_provider_refund ON public.refunds(provider_refund_id) WHERE commerce_key IS NOT NULL AND provider_refund_id IS NOT NULL;
+ALTER TABLE public.shipments ADD COLUMN provider_shipment_id text, ADD COLUMN carrier_url text;
+CREATE UNIQUE INDEX commerce_tracking_shipment ON public.shipments(carrier_code,tracking_number) WHERE tracking_number IS NOT NULL;
+CREATE INDEX commerce_shipments_vendor_order ON public.shipments(vendor_order_id);
+
+CREATE FUNCTION public.commerce_check_ledger_group() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM public.financial_ledger_entries WHERE entry_group_id=NEW.id GROUP BY entry_group_id
+   HAVING COUNT(*)>=2 AND SUM(CASE WHEN direction='debit' THEN amount_minor ELSE -amount_minor END)=0
+      AND bool_and(currency=NEW.currency))
+ THEN RAISE EXCEPTION 'Commerce ledger group must balance in one currency' USING ERRCODE='23514'; END IF;
+ RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER trg_commerce_ledger_balanced AFTER INSERT ON public.commerce_ledger_transactions
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.commerce_check_ledger_group();
+CREATE TRIGGER trg_commerce_ledger_group_immutable BEFORE UPDATE OR DELETE ON public.commerce_ledger_transactions
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE FUNCTION public.commerce_post_ledger(p_kind text,p_ref uuid,p_amount bigint,p_debit text,p_credit text,p_actor uuid,p_org uuid)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE group_id uuid;
+BEGIN
+ IF p_amount=0 THEN RETURN; END IF;
+ INSERT INTO public.commerce_ledger_transactions(kind,reference_id) VALUES(p_kind,p_ref)
+ ON CONFLICT(kind,reference_id) DO NOTHING RETURNING id INTO group_id;
+ IF group_id IS NULL THEN RETURN; END IF;
+ INSERT INTO public.financial_ledger_entries(entry_group_id,account_type,direction,amount_minor,reference_type,reference_id,
+  description,owner_user_id,owner_organization_id)
+ VALUES(group_id,p_debit,'debit',p_amount,'commerce.'||p_kind,p_ref,p_kind,p_actor,p_org),
+       (group_id,p_credit,'credit',p_amount,'commerce.'||p_kind,p_ref,p_kind,p_actor,p_org);
+END $$;
+
+CREATE FUNCTION public.commerce_exception(p_key text,p_payment uuid,p_expected bigint,p_reported bigint,p_reason text)
+RETURNS void LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.payment_reconciliation_records(reconciliation_date,provider,payment_id,expected_minor,reported_minor,status,notes,exception_key)
+ VALUES(current_date,'razorpay',p_payment,p_expected,p_reported,'discrepancy',p_reason,p_key)
+ ON CONFLICT(exception_key) DO NOTHING
+$$;
+
+CREATE FUNCTION public.commerce_expire_checkout(p_id uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE checkout public.checkout_sessions; parent_order uuid; hold record;
+BEGIN
+ SELECT * INTO checkout FROM public.checkout_sessions WHERE id=p_id FOR UPDATE;
+ IF NOT FOUND OR checkout.state NOT IN ('quoted','awaiting_payment') OR checkout.expires_at>clock_timestamp() THEN RETURN false; END IF;
+ IF checkout.state='awaiting_payment' THEN
+   SELECT id INTO parent_order FROM public.orders WHERE checkout_session_id=p_id FOR UPDATE;
+   FOR hold IN SELECT r.id,r.inventory_id,r.quantity FROM public.inventory_reservations r
+     JOIN public.inventories i ON i.id=r.inventory_id WHERE r.checkout_session_id=p_id AND r.status='active'
+     ORDER BY i.location_id,i.id FOR UPDATE OF i
+   LOOP
+     UPDATE public.inventories SET reserved_qty=reserved_qty-hold.quantity,version=version+1 WHERE id=hold.inventory_id AND reserved_qty>=hold.quantity;
+     IF NOT FOUND THEN RAISE EXCEPTION 'Reserved balance requires reconciliation' USING ERRCODE='TP409'; END IF;
+     UPDATE public.inventory_reservations SET status='expired' WHERE id=hold.id;
+     PERFORM public.commerce_record_movement(hold.inventory_id,'release',hold.quantity,parent_order,NULL);
+   END LOOP;
+   UPDATE public.commerce_coupon_holds SET state='released' WHERE checkout_id=p_id AND state='reserved';
+   UPDATE public.orders SET status='cancelled',cancelled_at=now(),cancellation_reason='Checkout expired' WHERE id=parent_order;
+   UPDATE public.vendor_orders SET status='cancelled' WHERE order_id=parent_order;
+   INSERT INTO public.order_status_history(order_id,from_status,to_status,notes) VALUES(parent_order,'pending_payment','cancelled','Checkout expired');
+   PERFORM public.commerce_notify_order(parent_order,'commerce.payment.expired','Payment window closed','The stock reservation expired. Open your order for status.');
+ END IF;
+ UPDATE public.checkout_sessions SET state='expired' WHERE id=p_id;
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.commerce_claim_intent(p_id uuid)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE p public.payments; checkout public.checkout_sessions; first_attempt boolean; session_id uuid;
+BEGIN
+ SELECT o.checkout_session_id INTO session_id FROM public.payments payment JOIN public.orders o ON o.id=payment.source_id
+ WHERE payment.id=p_id AND payment.source_domain='product_order' AND payment.provider='razorpay';
+ SELECT * INTO checkout FROM public.checkout_sessions WHERE id=session_id FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO p FROM public.payments WHERE id=p_id FOR UPDATE;
+ IF p.intent_state IN ('ready','exception') OR p.intent_state IS NULL THEN RETURN NULL; END IF;
+ first_attempt:=p.intent_state='queued';
+ IF first_attempt AND (checkout.state<>'awaiting_payment' OR checkout.expires_at<=clock_timestamp()) THEN
+   UPDATE public.payments SET status='cancelled',intent_state='exception' WHERE id=p_id;
+   RETURN NULL;
+ END IF;
+ IF first_attempt THEN
+   UPDATE public.payments SET intent_state='creating',intent_started_at=now() WHERE id=p_id RETURNING * INTO p;
+ END IF;
+ RETURN jsonb_build_object('id',p.id,'amountMinor',p.amount_minor::text,'currency',p.currency,
+  'receipt','tp_'||replace(p.id::text,'-',''),'create',first_attempt,'startedAt',p.intent_started_at);
+END $$;
+
+CREATE FUNCTION public.commerce_attach_intent(p_id uuid,p_order text,p_amount bigint,p_currency text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE p public.payments;
+BEGIN
+ SELECT * INTO p FROM public.payments WHERE id=p_id AND provider='razorpay' FOR UPDATE;
+ IF NOT FOUND OR p.intent_state IS NULL THEN RETURN false; END IF;
+ IF p.provider_order_id=p_order THEN RETURN p.amount_minor=p_amount AND p.currency=p_currency; END IF;
+ IF p.intent_state<>'creating' OR p.provider_order_id IS NOT NULL OR p.amount_minor<>p_amount OR p.currency<>p_currency THEN
+   PERFORM public.commerce_exception('intent:'||p_id,p_id,p.amount_minor,p_amount,'Provider order differs from the checkout intent.');
+   RETURN false;
+ END IF;
+ UPDATE public.payments SET provider_order_id=p_order,intent_state='ready',status='pending' WHERE id=p_id;
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.commerce_unresolved_intent(p_id uuid,p_reason text) RETURNS void
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE amount bigint;
+BEGIN
+ UPDATE public.payments SET intent_state='exception' WHERE id=p_id AND intent_state='creating' RETURNING amount_minor INTO amount;
+ IF FOUND THEN PERFORM public.commerce_exception('intent:'||p_id,p_id,amount,0,p_reason); END IF;
+END $$;
+
+CREATE FUNCTION public.commerce_notify_order(p_order uuid,p_event text,p_title text,p_text text) RETURNS void
+ LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ WITH created AS (
+   INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+   VALUES('order',p_order,p_event,'{}') RETURNING id
+ )
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ SELECT o.user_id,'order',p_title,p_text,'/orders/'||o.id::text,jsonb_build_object('orderId',p_order,'eventId',created.id)
+ FROM public.orders o CROSS JOIN created WHERE o.id=p_order
+$$;
+
+CREATE FUNCTION public.commerce_apply_capture(p_order_ref text,p_payment_ref text,p_amount bigint,p_currency text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE p public.payments; parent public.orders; checkout public.checkout_sessions; already public.commerce_captures;
+ apply_to_order boolean; capture_id uuid; resume_cart public.carts;
+BEGIN
+ SELECT * INTO p FROM public.payments WHERE provider='razorpay' AND provider_order_id=p_order_ref
+  AND source_domain='product_order' AND intent_state='ready';
+ IF NOT FOUND THEN
+   PERFORM public.commerce_exception('unlinked:'||p_payment_ref,NULL,0,p_amount,'Captured payment has no known provider order.');
+   RETURN 'unlinked';
+ END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=p.source_id;
+ SELECT * INTO checkout FROM public.checkout_sessions WHERE id=parent.checkout_session_id FOR UPDATE;
+ SELECT * INTO parent FROM public.orders WHERE id=p.source_id FOR UPDATE;
+ SELECT * INTO p FROM public.payments WHERE id=p.id FOR UPDATE;
+ SELECT * INTO already FROM public.commerce_captures WHERE provider_payment_id=p_payment_ref;
+ IF FOUND THEN
+   IF already.order_id<>parent.id THEN
+     PERFORM public.commerce_exception('cross-order:'||p_payment_ref,p.id,p.amount_minor,p_amount,'Provider payment is already associated with another order.');
+     RETURN 'mismatch';
+   END IF;
+   RETURN CASE WHEN already.applied THEN 'confirmed' ELSE 'reconciliation' END;
+ END IF;
+ IF p_amount IS DISTINCT FROM p.amount_minor OR p_currency IS DISTINCT FROM p.currency OR p_currency<>'INR' THEN
+   PERFORM public.commerce_exception('amount:'||p_payment_ref,p.id,p.amount_minor,p_amount,'Capture amount or currency differs from the approved checkout.');
+   RETURN 'mismatch';
+ END IF;
+ IF checkout.state='awaiting_payment' AND checkout.expires_at<=clock_timestamp() THEN
+   PERFORM public.commerce_expire_checkout(checkout.id);
+   checkout.state:='expired';
+ END IF;
+ apply_to_order:=checkout.state='awaiting_payment' AND parent.status='pending_payment'
+   AND p.provider_payment_id IS NULL AND EXISTS(
+     SELECT 1 FROM public.inventory_reservations WHERE checkout_session_id=checkout.id AND status='active');
+ IF p.provider_payment_id IS NULL THEN
+   UPDATE public.payments SET provider_payment_id=p_payment_ref,status='captured',captured_at=now() WHERE id=p.id;
+   capture_id:=p.id;
+ ELSE
+   INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,provider_payment_id,amount_minor,status,captured_at)
+   VALUES(p.payer_user_id,'product_order',parent.id,'razorpay',p_payment_ref,p_amount,'captured',now()) RETURNING id INTO capture_id;
+ END IF;
+ INSERT INTO public.commerce_captures(provider_payment_id,payment_id,provider_order_id,order_id,applied)
+ VALUES(p_payment_ref,capture_id,p_order_ref,parent.id,apply_to_order);
+ PERFORM public.commerce_post_ledger('capture',capture_id,p_amount,'escrow_holding','customer_receivable',parent.user_id,NULL);
+ IF NOT apply_to_order THEN
+   IF checkout.state IN ('expired','awaiting_payment') THEN UPDATE public.checkout_sessions SET state='reconciliation' WHERE id=checkout.id; END IF;
+   PERFORM public.commerce_exception('unapplied:'||p_payment_ref,capture_id,0,p_amount,'Payment arrived late or was an additional capture. Review the queued refund.');
+   INSERT INTO public.refunds(payment_id,amount_minor,reason,commerce_key)
+    VALUES(capture_id,p_amount,'Unapplied payment capture','unapplied:'||p_payment_ref);
+   RETURN 'reconciliation';
+ END IF;
+
+ UPDATE public.checkout_sessions SET state='confirmed' WHERE id=checkout.id;
+ UPDATE public.orders SET status='confirmed',placed_at=now() WHERE id=parent.id;
+ UPDATE public.vendor_orders SET status='confirmed' WHERE order_id=parent.id AND status='pending_payment';
+ INSERT INTO public.order_status_history(order_id,from_status,to_status,notes) VALUES(parent.id,'pending_payment','confirmed','Provider captured the approved amount');
+ INSERT INTO public.coupon_redemptions(coupon_id,user_id,order_id,discount_applied_minor)
+   SELECT coupon_id,user_id,parent.id,discount_minor FROM public.commerce_coupon_holds WHERE checkout_id=checkout.id AND state='reserved';
+ UPDATE public.commerce_coupon_holds SET state='redeemed' WHERE checkout_id=checkout.id AND state='reserved';
+ SELECT * INTO resume_cart FROM public.carts WHERE id=checkout.cart_id FOR UPDATE;
+ IF resume_cart.version=checkout.cart_version THEN
+   DELETE FROM public.cart_items ci WHERE ci.cart_id=resume_cart.id AND ci.id IN
+     (SELECT (l->>'line_id')::uuid FROM jsonb_array_elements(checkout.quote->'lines') l);
+   UPDATE public.carts SET version=version+1,applied_coupon_code=NULL WHERE id=resume_cart.id;
+ END IF;
+ PERFORM public.commerce_notify_order(parent.id,'commerce.order.confirmed','Order confirmed','Your marketplace order is confirmed.');
+ RETURN 'confirmed';
+END $$;
+
+CREATE FUNCTION public.commerce_notify_seller_order() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.status='confirmed' AND (TG_OP='INSERT' OR OLD.status IS DISTINCT FROM 'confirmed')
+   AND EXISTS(SELECT 1 FROM public.orders o WHERE o.id=NEW.order_id AND o.checkout_session_id IS NOT NULL) THEN
+   INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+    SELECT o.owner_user_id,'order','New marketplace order','Open your seller workspace to review fulfillment.',
+      '/identity/vendor/orders/'||NEW.id::text,jsonb_build_object('vendorOrderId',NEW.id)
+    FROM public.vendors v JOIN public.organizations o ON o.id=v.organization_id WHERE v.id=NEW.vendor_id;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_commerce_seller_order_notice AFTER INSERT OR UPDATE OF status ON public.vendor_orders
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_notify_seller_order();
+
+CREATE FUNCTION public.commerce_receive_webhook(p_provider text,p_event text,p_kind text,p_hash text,p_data jsonb)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE accepted uuid; original text;
+BEGIN
+ INSERT INTO public.payment_webhook_events(provider,provider_event_id,event_type,signature_verified,payload,payload_sha256)
+ VALUES(p_provider,p_event,p_kind,true,p_data,p_hash) ON CONFLICT(provider,provider_event_id) DO NOTHING RETURNING id INTO accepted;
+ IF accepted IS NULL THEN
+   SELECT payload_sha256 INTO original FROM public.payment_webhook_events WHERE provider=p_provider AND provider_event_id=p_event;
+   IF original IS DISTINCT FROM p_hash THEN RAISE EXCEPTION 'Webhook event identifier conflicts with its original payload.' USING ERRCODE='TP410'; END IF;
+   RETURN false;
+ END IF;
+ INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.payment_webhook',jsonb_build_object('eventId',accepted));
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.commerce_apply_webhook(p_id uuid) RETURNS text
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE e public.payment_webhook_events; result text;
+BEGIN
+ SELECT * INTO e FROM public.payment_webhook_events WHERE id=p_id AND signature_verified AND provider='razorpay' FOR UPDATE;
+ IF NOT FOUND OR e.processing_status IN ('processed','ignored') THEN RETURN 'already_processed'; END IF;
+ IF e.event_type IN ('payment.captured','order.paid') AND e.payload->>'status'='captured' THEN
+   result:=public.commerce_apply_capture(e.payload->>'orderId',e.payload->>'paymentId',(e.payload->>'amountMinor')::bigint,e.payload->>'currency');
+   IF result='unlinked' THEN RETURN result; END IF;
+   UPDATE public.payment_webhook_events SET processing_status='processed',processed_at=now(),error_message=NULL WHERE id=p_id;
+   RETURN result;
+ END IF;
+ UPDATE public.payment_webhook_events SET processing_status='ignored',processed_at=now() WHERE id=p_id;
+ RETURN 'ignored';
+END $$;
+
+CREATE FUNCTION public.commerce_refresh_order_state(p_order uuid) RETURNS text
+ LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE next_status text;
+BEGIN
+ SELECT CASE WHEN bool_and(status='cancelled') THEN 'cancelled'
+   WHEN bool_and(status IN ('cancelled','delivered')) THEN 'delivered'
+   WHEN bool_or(status IN ('delivery_failed','returned_to_origin','exception')) THEN 'exception'
+   WHEN bool_and(status IN ('cancelled','shipped','out_for_delivery')) THEN 'shipped'
+   WHEN bool_or(status IN ('cancelled','shipped','out_for_delivery','delivered')) THEN 'partially_fulfilled'
+   WHEN bool_and(status IN ('ready_for_pickup','packed')) THEN 'packed'
+   WHEN bool_or(status IN ('processing','packed','ready_for_pickup')) THEN 'processing'
+   WHEN bool_and(status='pending_payment') THEN 'pending_payment' ELSE 'confirmed' END
+ INTO next_status FROM public.vendor_orders WHERE order_id=p_order;
+ UPDATE public.orders SET status=next_status WHERE id=p_order;
+ RETURN next_status;
+END $$;
+
+CREATE FUNCTION public.commerce_fulfill_order(p_actor uuid,p_org uuid,p_child uuid,p_action text,p_payload jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE child public.vendor_orders; parent public.orders; vendor uuid; next_status text; line record; shipment_id uuid;
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ ELSIF p_action IN ('delivered','delivery-failed','out-for-delivery','rto') THEN
+   RAISE insufficient_privilege;
+ ELSE vendor:=public.market_vendor(p_actor,p_org,'commerce.fulfill');
+ END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child AND (vendor IS NULL OR vendor_id=vendor);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id AND checkout_session_id IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ next_status:=CASE WHEN child.status='confirmed' AND p_action='process' THEN 'processing'
+   WHEN child.status IN ('confirmed','processing') AND p_action='pack' THEN 'packed'
+   WHEN child.status='packed' AND p_action='ready' THEN 'ready_for_pickup'
+   WHEN child.status IN ('packed','ready_for_pickup') AND p_action='ship' THEN 'shipped'
+   WHEN child.status='shipped' AND p_action='out-for-delivery' THEN 'out_for_delivery'
+   WHEN child.status IN ('shipped','out_for_delivery','delivery_failed') AND p_action='delivered' THEN 'delivered'
+   WHEN child.status IN ('shipped','out_for_delivery') AND p_action='delivery-failed' THEN 'delivery_failed'
+   WHEN child.status IN ('shipped','out_for_delivery','delivery_failed') AND p_action='rto' THEN 'returned_to_origin' END;
+ IF next_status IS NULL THEN RAISE EXCEPTION 'This fulfillment transition is unavailable.' USING ERRCODE='TP409'; END IF;
+ IF p_action='ship' THEN
+   IF NULLIF(p_payload->>'tracking','') IS NULL OR NULLIF(p_payload->>'carrier','') IS NULL THEN
+     RAISE EXCEPTION 'Enter the real carrier and tracking number.' USING ERRCODE='22023'; END IF;
+   INSERT INTO public.shipments(vendor_order_id,carrier_code,tracking_number,carrier_url,status)
+    VALUES(p_child,p_payload->>'carrier',p_payload->>'tracking',p_payload->>'trackingUrl','picked_up') RETURNING id INTO shipment_id;
+   FOR line IN SELECT r.id,r.inventory_id,r.quantity FROM public.inventory_reservations r
+     JOIN public.inventories i ON i.id=r.inventory_id JOIN public.vendor_orders c ON c.vendor_id=i.vendor_id
+     WHERE r.order_id=parent.id AND c.id=p_child AND r.status='active'
+     ORDER BY i.location_id,i.id FOR UPDATE OF i
+   LOOP
+     UPDATE public.inventories i SET available_qty=i.available_qty-line.quantity,reserved_qty=i.reserved_qty-line.quantity,version=i.version+1
+       WHERE i.id=line.inventory_id AND i.reserved_qty>=line.quantity;
+     IF NOT FOUND THEN RAISE EXCEPTION 'A stock hold requires reconciliation before dispatch.' USING ERRCODE='TP409'; END IF;
+     UPDATE public.inventory_reservations SET status='committed' WHERE id=line.id;
+     PERFORM public.commerce_record_movement(line.inventory_id,'commit_sale',-line.quantity,parent.id,p_actor);
+   END LOOP;
+ ELSIF p_action IN ('delivered','out-for-delivery','delivery-failed','rto') THEN
+   UPDATE public.shipments SET status=CASE p_action WHEN 'delivered' THEN 'delivered' WHEN 'out-for-delivery' THEN 'out_for_delivery'
+      WHEN 'rto' THEN 'rto_delivered' ELSE 'failed' END,delivered_at=CASE WHEN p_action='delivered' THEN now() END
+    WHERE vendor_order_id=p_child RETURNING id INTO shipment_id;
+ END IF;
+ IF shipment_id IS NOT NULL THEN
+   INSERT INTO public.shipment_events(shipment_id,event_code,description,occurred_at)
+   VALUES(shipment_id,p_action,p_payload->>'reason',now());
+ END IF;
+ UPDATE public.vendor_orders SET status=next_status,package_snapshot=CASE WHEN p_action='pack' THEN p_payload-'reason' ELSE package_snapshot END,
+   delivered_at=CASE WHEN p_action='delivered' THEN now() ELSE delivered_at END WHERE id=p_child;
+ INSERT INTO public.order_status_history(order_id,vendor_order_id,from_status,to_status,actor_id,notes)
+ VALUES(parent.id,p_child,child.status,next_status,p_actor,p_payload->>'reason');
+ PERFORM public.commerce_refresh_order_state(parent.id);
+ PERFORM public.identity_audit(p_actor,'commerce.fulfillment.'||next_status,'vendor_order',p_child,p_request);
+ PERFORM public.commerce_notify_order(parent.id,'commerce.fulfillment.'||next_status,'Order status updated',
+   'Open your order to see the latest fulfillment status.');
+ RETURN jsonb_build_object('id',p_child,'status',next_status,'shipmentId',shipment_id);
+END $$;
+
+ALTER TABLE public.commerce_captures ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_ledger_transactions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.commerce_captures,public.commerce_ledger_transactions,public.payments,public.refunds,public.payment_webhook_events
+ FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.commerce_check_ledger_group(),public.commerce_post_ledger(text,uuid,bigint,text,text,uuid,uuid),
+ public.commerce_exception(text,uuid,bigint,bigint,text),public.commerce_expire_checkout(uuid),public.commerce_claim_intent(uuid),
+ public.commerce_attach_intent(uuid,text,bigint,text),public.commerce_unresolved_intent(uuid,text),
+ public.commerce_notify_order(uuid,text,text,text),public.commerce_apply_capture(text,text,bigint,text),
+ public.commerce_receive_webhook(text,text,text,text,jsonb),public.commerce_apply_webhook(uuid),
+ public.commerce_refresh_order_state(uuid),public.commerce_fulfill_order(uuid,uuid,uuid,text,jsonb,text),public.commerce_notify_seller_order()
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.commerce_receive_webhook(text,text,text,text,jsonb),
+   public.commerce_apply_capture(text,text,bigint,text),public.commerce_fulfill_order(uuid,uuid,uuid,text,jsonb,text) TO tailorpath_api;
+   GRANT SELECT ON public.orders,public.vendor_orders,public.order_items,public.order_status_history,public.payments,
+    public.shipments,public.shipment_events,public.refunds,public.payment_reconciliation_records,public.commerce_delivery_rates TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   GRANT EXECUTE ON FUNCTION public.commerce_claim_intent(uuid),public.commerce_attach_intent(uuid,text,bigint,text),
+    public.commerce_unresolved_intent(uuid,text),public.commerce_expire_checkout(uuid),public.commerce_apply_webhook(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0019_commerce_payments_and_fulfillment.sql
+
+-- >>> BEGIN MIGRATION: 0020_commerce_returns_and_operations.sql
+ALTER TABLE public.return_items ALTER COLUMN quantity TYPE numeric;
+ALTER TABLE public.return_items ADD CHECK(scale(quantity)<=6);
+ALTER TABLE public.refunds ADD COLUMN return_request_id uuid REFERENCES public.return_requests(id) ON DELETE RESTRICT;
+ALTER TABLE public.payments ADD COLUMN cod_collected_minor bigint NOT NULL DEFAULT 0 CHECK(cod_collected_minor BETWEEN 0 AND amount_minor);
+CREATE INDEX commerce_refund_balance ON public.refunds(payment_id,status);
+CREATE INDEX commerce_returns_user ON public.return_requests(user_id,id);
+CREATE INDEX commerce_returns_vendor ON public.return_requests(vendor_order_id,id);
+CREATE INDEX commerce_return_items_line ON public.return_items(order_item_id);
+
+CREATE FUNCTION public.commerce_admin_rate(p_actor uuid,p jsonb,p_request text) RETURNS jsonb
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved public.commerce_delivery_rates;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ INSERT INTO public.commerce_delivery_rates(location_id,destination_pin,label,shipping_minor,shipping_tax_bps,cod_allowed,cod_limit_minor,active)
+ VALUES((p->>'locationId')::uuid,p->>'pin',p->>'label',(p->>'shippingMinor')::bigint,(p->>'shippingTaxBps')::int,
+   (p->>'codAllowed')::boolean,(p->>'codLimitMinor')::bigint,(p->>'active')::boolean)
+ ON CONFLICT(location_id,destination_pin) DO UPDATE SET label=EXCLUDED.label,shipping_minor=EXCLUDED.shipping_minor,
+ shipping_tax_bps=EXCLUDED.shipping_tax_bps,cod_allowed=EXCLUDED.cod_allowed,cod_limit_minor=EXCLUDED.cod_limit_minor,active=EXCLUDED.active
+ RETURNING * INTO saved;
+ PERFORM public.identity_audit(p_actor,'commerce.delivery_rate.saved','commerce_delivery_rate',saved.id,p_request,p);
+ RETURN to_jsonb(saved);
+END $$;
+
+CREATE FUNCTION public.commerce_promotion(p_actor uuid,p_id uuid,p jsonb,p_request text) RETURNS jsonb
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved public.coupons; v_id uuid:=COALESCE(p_id,gen_random_uuid());
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ IF p_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.coupons WHERE id=p_id) THEN RETURN NULL; END IF;
+ INSERT INTO public.coupons(id,code,title,discount_type,discount_value,max_discount_minor,min_order_minor,usage_limit_total,
+   usage_limit_per_user,valid_from,valid_until,is_active,vendor_id,category_id,product_id,minimum_quantity,first_order_only,
+   wholesale_eligible,eligible_user_id)
+ VALUES(v_id,p->>'code',p->>'title',p->>'type',(p->>'value')::int,(p->>'maximum')::bigint,
+   (p->>'minimum')::bigint,(p->>'totalUses')::int,(p->>'usesPerCustomer')::int,(p->>'validFrom')::timestamptz,(p->>'validUntil')::timestamptz,
+   (p->>'active')::boolean,(p->>'vendorId')::uuid,(p->>'categoryId')::uuid,(p->>'productId')::uuid,
+   (p->>'minimumQuantity')::numeric,(p->>'firstOrderOnly')::boolean,(p->>'wholesaleEligible')::boolean,(p->>'eligibleUserId')::uuid)
+ ON CONFLICT(id) DO UPDATE SET code=EXCLUDED.code,title=EXCLUDED.title,discount_type=EXCLUDED.discount_type,
+ discount_value=EXCLUDED.discount_value,max_discount_minor=EXCLUDED.max_discount_minor,min_order_minor=EXCLUDED.min_order_minor,
+ usage_limit_total=EXCLUDED.usage_limit_total,usage_limit_per_user=EXCLUDED.usage_limit_per_user,valid_from=EXCLUDED.valid_from,
+ valid_until=EXCLUDED.valid_until,is_active=EXCLUDED.is_active,vendor_id=EXCLUDED.vendor_id,category_id=EXCLUDED.category_id,
+ product_id=EXCLUDED.product_id,minimum_quantity=EXCLUDED.minimum_quantity,first_order_only=EXCLUDED.first_order_only,
+ wholesale_eligible=EXCLUDED.wholesale_eligible,eligible_user_id=EXCLUDED.eligible_user_id RETURNING * INTO saved;
+ PERFORM public.identity_audit(p_actor,'commerce.coupon.saved','coupon',saved.id,p_request);
+ RETURN to_jsonb(saved)-'eligible_user_id';
+END $$;
+
+CREATE FUNCTION public.commerce_open_refund(p_payment uuid,p_key text,p_amount bigint,p_reason text,p_requester uuid,p_item uuid,p_return uuid)
+RETURNS uuid LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE paid public.payments; r public.refunds; booked bigint;
+BEGIN
+ IF p_amount=0 THEN RETURN NULL; END IF;
+ SELECT * INTO paid FROM public.payments WHERE id=p_payment AND status IN ('captured','partially_refunded','refunded') FOR UPDATE;
+ IF NOT FOUND OR paid.provider<>'razorpay' THEN
+   RAISE EXCEPTION 'This payment requires finance reconciliation before a refund.' USING ERRCODE='TP409';
+ END IF;
+ SELECT * INTO r FROM public.refunds WHERE commerce_key=p_key;
+ IF FOUND THEN
+   IF r.payment_id<>p_payment OR r.amount_minor<>p_amount THEN RAISE EXCEPTION 'Refund key and amount conflict.' USING ERRCODE='TP410'; END IF;
+   RETURN r.id;
+ END IF;
+ SELECT COALESCE(SUM(amount_minor),0) INTO booked FROM public.refunds WHERE payment_id=p_payment AND status IN ('initiated','processing','processed');
+ IF p_amount<0 OR booked+p_amount>paid.amount_minor THEN
+   RAISE EXCEPTION 'The refund would exceed the remaining captured amount.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.refunds(payment_id,commerce_key,amount_minor,reason,requested_by,order_item_id,return_request_id)
+ VALUES(p_payment,p_key,p_amount,p_reason,p_requester,p_item,p_return) RETURNING * INTO r;
+ RETURN r.id;
+END $$;
+
+CREATE FUNCTION public.commerce_cancel_item(p_user uuid,p_order uuid,p_item uuid,p_key uuid,p_reason text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; item public.order_items; hold public.inventory_reservations;
+ result jsonb; charge uuid; refund uuid; scope text:='commerce.cancel';
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('order',p_order,'item',p_item,'reason',p_reason));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=p_order AND user_id=p_user AND checkout_session_id IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO item FROM public.order_items WHERE id=p_item AND order_id=parent.id FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF item.cancelled_at IS NOT NULL THEN RAISE EXCEPTION 'This line was already cancelled.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=item.vendor_order_id FOR UPDATE;
+ IF child.status NOT IN ('confirmed','processing') OR parent.placed_at IS NULL THEN
+   RAISE EXCEPTION 'This item is past the self-service cancellation stage.' USING ERRCODE='TP409'; END IF;
+ PERFORM 1 FROM public.inventories WHERE id=item.inventory_id FOR UPDATE;
+ SELECT * INTO hold FROM public.inventory_reservations WHERE inventory_id=item.inventory_id AND order_id=parent.id AND status='active' FOR UPDATE;
+ IF NOT FOUND OR hold.quantity<item.stock_quantity THEN
+   RAISE EXCEPTION 'This cancellation needs inventory reconciliation.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.inventories SET reserved_qty=reserved_qty-item.stock_quantity,version=version+1
+ WHERE id=item.inventory_id AND reserved_qty>=item.stock_quantity;
+ IF NOT FOUND THEN RAISE EXCEPTION 'This cancellation needs inventory reconciliation.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.inventory_reservations SET status=CASE WHEN quantity=item.stock_quantity THEN 'released' ELSE 'active' END,
+  quantity=CASE WHEN quantity=item.stock_quantity THEN quantity ELSE quantity-item.stock_quantity END WHERE id=hold.id;
+ PERFORM public.commerce_record_movement(item.inventory_id,'release',item.stock_quantity,parent.id,p_user);
+ UPDATE public.order_items SET cancelled_at=now() WHERE id=p_item;
+ IF NOT EXISTS(SELECT 1 FROM public.order_items WHERE vendor_order_id=child.id AND cancelled_at IS NULL) THEN
+   UPDATE public.vendor_orders SET status='cancelled' WHERE id=child.id;
+ END IF;
+ IF parent.payment_method='online' THEN
+   SELECT payment_id INTO charge FROM public.commerce_captures WHERE order_id=parent.id AND applied;
+   refund:=public.commerce_open_refund(charge,'cancel:'||p_item,item.line_total_minor,p_reason,p_user,p_item,NULL);
+ END IF;
+ INSERT INTO public.order_status_history(order_id,vendor_order_id,from_status,to_status,actor_id,notes)
+ VALUES(parent.id,child.id,child.status,'item_cancelled',p_user,p_reason);
+ PERFORM public.commerce_refresh_order_state(parent.id);
+ PERFORM public.commerce_notify_order(parent.id,'commerce.item.cancelled','Order updated','An item was cancelled. Open the order for details.');
+ RETURN public.commerce_end_command(p_user,scope,p_key,jsonb_build_object('id',p_item,'refundId',refund,'cancelled',true));
+END $$;
+
+CREATE FUNCTION public.commerce_request_return(p_user uuid,p_order uuid,p_key uuid,p jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; item public.order_items; qty numeric; existing numeric; return_id uuid;
+ result jsonb; scope text:='commerce.return';
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,p||jsonb_build_object('order',p_order));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=p_order AND user_id=p_user AND checkout_session_id IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO item FROM public.order_items WHERE id=(p->>'itemId')::uuid AND order_id=parent.id AND cancelled_at IS NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=item.vendor_order_id FOR UPDATE;
+ qty:=(p->>'quantity')::numeric;
+ SELECT COALESCE(SUM(i.quantity),0) INTO existing FROM public.return_items i JOIN public.return_requests r ON r.id=i.return_request_id
+  WHERE i.order_item_id=item.id AND r.status<>'rejected';
+ IF child.status<>'delivered' OR child.delivered_at IS NULL OR COALESCE((item.commerce_snapshot->>'return_days')::int,0)<=0
+    OR child.delivered_at+make_interval(days=>(item.commerce_snapshot->>'return_days')::int)<now()
+    OR qty<=0 OR scale(qty)>6 OR existing+qty>item.quantity
+    OR (item.commerce_snapshot->>'sell_unit' NOT IN ('meter','centimeter','yard','gram','kilogram') AND mod(qty,1)<>0)
+ THEN RAISE EXCEPTION 'The item, quantity or delivery date is outside the return policy.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.return_requests(order_id,vendor_order_id,user_id,request_type,reason_code,description)
+ VALUES(parent.id,child.id,p_user,p->>'type',p->>'reason',p->>'description') RETURNING id INTO return_id;
+ INSERT INTO public.return_items(return_request_id,order_item_id,quantity) VALUES(return_id,item.id,qty);
+ INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+ VALUES('return',return_id,'commerce.return.requested',jsonb_build_object('vendorOrderId',child.id));
+ PERFORM public.commerce_notify_order(parent.id,'commerce.return.requested','Return request received','Open your order to track the request.');
+ RETURN public.commerce_end_command(p_user,scope,p_key,jsonb_build_object('id',return_id,'status','requested'));
+END $$;
+
+CREATE FUNCTION public.commerce_return_decision(p_actor uuid,p_org uuid,p_id uuid,p_action text,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.return_requests; item public.order_items; parent public.orders; seller uuid; next_status text;
+  return_quantity numeric; already_quantity numeric; merchandise bigint; amount bigint; charge uuid; refund uuid;
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ ELSE seller:=public.market_vendor(p_actor,p_org,'commerce.fulfill'); END IF;
+ SELECT rr.* INTO r FROM public.return_requests rr JOIN public.vendor_orders c ON c.id=rr.vendor_order_id
+ WHERE rr.id=p_id AND (seller IS NULL OR c.vendor_id=seller);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=r.order_id FOR UPDATE;
+ SELECT * INTO r FROM public.return_requests WHERE id=p_id FOR UPDATE;
+ next_status:=CASE WHEN r.status='requested' AND p_action='review' THEN 'under_review'
+   WHEN r.status IN ('requested','under_review') AND p_action='approve' THEN 'approved'
+   WHEN r.status IN ('requested','under_review') AND p_action='reject' THEN 'rejected'
+   WHEN r.status IN ('approved','pickup_scheduled') AND p_action='receive' THEN 'received'
+   WHEN r.status='received' AND p_action='inspect' THEN 'inspected'
+   WHEN r.status='inspected' AND p_action='refund' AND r.request_type='return_refund' THEN 'refund_initiated'
+   END;
+ IF next_status IS NULL THEN RAISE EXCEPTION 'This return transition is unavailable.' USING ERRCODE='TP409'; END IF;
+ IF p_action='refund' THEN
+   SELECT oi.* INTO item FROM public.order_items oi JOIN public.return_items ri ON ri.order_item_id=oi.id WHERE ri.return_request_id=p_id LIMIT 1;
+   SELECT quantity INTO return_quantity FROM public.return_items WHERE return_request_id=p_id AND order_item_id=item.id;
+   SELECT COALESCE(SUM(i.quantity),0) INTO already_quantity FROM public.return_items i JOIN public.return_requests accepted ON accepted.id=i.return_request_id
+     WHERE i.order_item_id=item.id AND accepted.id<>p_id AND accepted.request_type='return_refund' AND accepted.status IN ('refund_initiated','resolved');
+   merchandise:=(item.commerce_snapshot->>'subtotalMinor')::bigint-(item.commerce_snapshot->>'discountMinor')::bigint;
+   amount:=floor(merchandise::numeric*(already_quantity+return_quantity)/item.quantity)-floor(merchandise::numeric*already_quantity/item.quantity);
+   SELECT payment_id INTO charge FROM public.commerce_captures WHERE order_id=parent.id AND applied;
+   refund:=public.commerce_open_refund(charge,'return:'||p_id,amount,p_reason,r.user_id,item.id,p_id);
+   IF refund IS NULL THEN next_status:='resolved'; END IF;
+ END IF;
+ UPDATE public.return_requests SET status=next_status,refund_amount_minor=COALESCE(amount,refund_amount_minor) WHERE id=p_id;
+ IF next_status IN ('approved','rejected','refund_initiated') THEN
+   PERFORM public.commerce_notify_order(parent.id,'commerce.return.'||next_status,
+    CASE next_status WHEN 'approved' THEN 'Return approved' WHEN 'rejected' THEN 'Return declined' ELSE 'Refund requested' END,
+    'Open your order to see the current return status.');
+ END IF;
+ PERFORM public.identity_audit(p_actor,'commerce.return.'||next_status,'return_request',p_id,p_request,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',p_id,'status',next_status,'refundId',refund);
+END $$;
+
+CREATE FUNCTION public.commerce_approve_refund(p_actor uuid,p_refund uuid,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.refunds;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO r FROM public.refunds WHERE id=p_refund AND commerce_key IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF r.requested_by=p_actor THEN RAISE insufficient_privilege; END IF;
+ IF r.status='initiated' THEN
+   UPDATE public.refunds SET status='processing',initiated_by=p_actor WHERE id=p_refund;
+   INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.refund',jsonb_build_object('refundId',p_refund));
+   PERFORM public.identity_audit(p_actor,'commerce.refund.approved','refund',p_refund,p_request,jsonb_build_object('reason',p_reason));
+ END IF;
+ RETURN jsonb_build_object('id',p_refund,'status',CASE WHEN r.status='initiated' THEN 'processing' ELSE r.status END);
+END $$;
+
+CREATE FUNCTION public.commerce_refund_job(p_id uuid) RETURNS jsonb
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('id',r.id,'providerRefundId',r.provider_refund_id,'providerPaymentId',p.provider_payment_id,
+  'amountMinor',r.amount_minor::text,'currency',r.currency)
+ FROM public.refunds r JOIN public.payments p ON p.id=r.payment_id
+ WHERE r.id=p_id AND r.status='processing' AND r.commerce_key IS NOT NULL AND p.provider='razorpay'
+$$;
+
+CREATE FUNCTION public.commerce_record_refund(p_id uuid,p_provider_id text,p_provider_payment text,p_amount bigint,p_currency text,p_status text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.refunds; pay public.payments; parent public.orders; applied boolean;
+BEGIN
+ SELECT * INTO r FROM public.refunds WHERE id=p_id AND commerce_key IS NOT NULL;
+ IF NOT FOUND THEN RETURN 'missing'; END IF;
+ SELECT * INTO pay FROM public.payments WHERE id=r.payment_id;
+ SELECT * INTO parent FROM public.orders WHERE id=pay.source_id FOR UPDATE;
+ SELECT * INTO pay FROM public.payments WHERE id=r.payment_id FOR UPDATE;
+ SELECT * INTO r FROM public.refunds WHERE id=p_id FOR UPDATE;
+ IF r.status='processed' THEN RETURN 'processed'; END IF;
+ IF r.status<>'processing' OR p_amount<>r.amount_minor OR r.currency IS DISTINCT FROM p_currency OR pay.provider_payment_id IS DISTINCT FROM p_provider_payment
+   OR (r.provider_refund_id IS NOT NULL AND r.provider_refund_id<>p_provider_id) THEN
+   PERFORM public.commerce_exception('refund:'||r.id,pay.id,r.amount_minor,p_amount,'Refund response did not match the approved operation.');
+   RETURN 'mismatch';
+ END IF;
+ UPDATE public.refunds SET provider_refund_id=p_provider_id,status=CASE p_status WHEN 'processed' THEN 'processed' WHEN 'failed' THEN 'failed' ELSE 'processing' END,
+  processed_at=CASE WHEN p_status='processed' THEN now() END WHERE id=p_id;
+ IF p_status='failed' THEN
+   PERFORM public.commerce_exception('refund:'||r.id,pay.id,r.amount_minor,0,'Provider reported a failed refund. Review before retrying.');
+   RETURN 'failed';
+ END IF;
+ IF p_status<>'processed' THEN RETURN 'processing'; END IF;
+ UPDATE public.payments SET refunded_minor=refunded_minor+r.amount_minor,
+  status=CASE WHEN refunded_minor+r.amount_minor=amount_minor THEN 'refunded' ELSE 'partially_refunded' END WHERE id=pay.id;
+ SELECT c.applied INTO applied FROM public.commerce_captures c WHERE c.payment_id=pay.id;
+ IF applied THEN UPDATE public.orders SET refunded_minor=refunded_minor+r.amount_minor WHERE id=parent.id; END IF;
+ UPDATE public.return_requests SET status='resolved' WHERE id=r.return_request_id AND status='refund_initiated';
+ PERFORM public.commerce_post_ledger('refund',r.id,r.amount_minor,'customer_receivable','escrow_holding',pay.payer_user_id,NULL);
+ PERFORM public.commerce_notify_order(parent.id,'commerce.refund.processed','Refund processed','Open your order to see the refund details.');
+ RETURN 'processed';
+END $$;
+
+CREATE FUNCTION public.commerce_review_product(p_user uuid,p_item uuid,p_stars int,p_title text,p_body text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE reward public.product_reviews; product uuid;
+BEGIN
+ SELECT v.product_id INTO product FROM public.order_items i JOIN public.orders o ON o.id=i.order_id
+  JOIN public.vendor_orders vorder ON vorder.id=i.vendor_order_id JOIN public.product_variants v ON v.id=i.variant_id
+ WHERE i.id=p_item AND i.cancelled_at IS NULL AND o.user_id=p_user AND o.checkout_session_id IS NOT NULL AND vorder.delivered_at IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ INSERT INTO public.product_reviews(product_id,order_item_id,user_id,rating,title,body)
+ VALUES(product,p_item,p_user,p_stars,p_title,p_body) ON CONFLICT(order_item_id) DO NOTHING RETURNING * INTO reward;
+ IF NOT FOUND THEN RAISE EXCEPTION 'This purchase already has a review.' USING ERRCODE='TP409'; END IF;
+ RETURN jsonb_build_object('id',reward.id,'rating',reward.rating);
+END $$;
+
+REVOKE ALL ON FUNCTION public.commerce_admin_rate(uuid,jsonb,text),public.commerce_promotion(uuid,uuid,jsonb,text),
+ public.commerce_open_refund(uuid,text,bigint,text,uuid,uuid,uuid),public.commerce_cancel_item(uuid,uuid,uuid,uuid,text),
+ public.commerce_request_return(uuid,uuid,uuid,jsonb),public.commerce_return_decision(uuid,uuid,uuid,text,text,text),
+ public.commerce_approve_refund(uuid,uuid,text,text),public.commerce_refund_job(uuid),
+ public.commerce_record_refund(uuid,text,text,bigint,text,text),public.commerce_review_product(uuid,uuid,int,text,text)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_admin_rate(uuid,jsonb,text),public.commerce_promotion(uuid,uuid,jsonb,text),
+   public.commerce_cancel_item(uuid,uuid,uuid,uuid,text),public.commerce_request_return(uuid,uuid,uuid,jsonb),
+   public.commerce_return_decision(uuid,uuid,uuid,text,text,text),public.commerce_approve_refund(uuid,uuid,text,text),
+   public.commerce_review_product(uuid,uuid,int,text,text) TO tailorpath_api;
+  GRANT SELECT ON public.return_requests,public.return_items,public.coupons,public.commerce_captures TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_refund_job(uuid),public.commerce_record_refund(uuid,text,text,bigint,text,text) TO tailorpath_worker;
+ END IF;
+END $$;
+
+CREATE FUNCTION public.commerce_resolve_exception(p_actor uuid,p_id uuid,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ UPDATE public.payment_reconciliation_records SET status='resolved',resolved_by=p_actor,resolved_at=now()
+ WHERE id=p_id AND exception_key IS NOT NULL AND status='discrepancy';
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'commerce.exception.resolved','payment_reconciliation_record',p_id,p_request,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',p_id,'status','resolved');
+END $$;
+
+CREATE FUNCTION public.commerce_support(p_actor uuid,p_order uuid,p_key uuid,p jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE result jsonb; ticket uuid; scope text:='commerce.support';
+BEGIN
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('order',p_order));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.orders WHERE id=p_order AND user_id=p_actor AND checkout_session_id IS NOT NULL) THEN RETURN NULL; END IF;
+ INSERT INTO public.support_tickets(user_id,category,subject,related_entity_type,related_entity_id)
+ VALUES(p_actor,p->>'reason',p->>'subject','marketplace_order',p_order) RETURNING id INTO ticket;
+ INSERT INTO public.ticket_messages(ticket_id,sender_user_id,body) VALUES(ticket,p_actor,p->>'message');
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',ticket,'status','open'));
+END $$;
+REVOKE ALL ON FUNCTION public.commerce_resolve_exception(uuid,uuid,text,text),public.commerce_support(uuid,uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_resolve_exception(uuid,uuid,text,text),public.commerce_support(uuid,uuid,uuid,jsonb) TO tailorpath_api;
+  GRANT SELECT ON public.support_tickets,public.ticket_messages TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0020_commerce_returns_and_operations.sql
+
+-- >>> BEGIN MIGRATION: 0021_commerce_reconciliation.sql
+ALTER TABLE public.payments ADD COLUMN commerce_reconcile_after timestamptz;
+ALTER TABLE public.refunds ADD COLUMN commerce_reconcile_after timestamptz;
+CREATE INDEX commerce_poll_orders ON public.payments(created_at,id) WHERE intent_state IN ('creating','ready') AND status IN ('created','pending');
+CREATE INDEX commerce_poll_refunds ON public.refunds(updated_at,id) WHERE commerce_key IS NOT NULL AND status='processing';
+CREATE INDEX commerce_dead_letter_jobs ON public.background_jobs(updated_at,id)
+ WHERE status='dead_letter' AND job_type IN ('commerce.payment_webhook','commerce.payment_intent','commerce.refund','commerce.payment_refresh');
+
+CREATE FUNCTION public.commerce_schedule_reconciliation() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE checkouts int; intents int; refunds_seen int; failures int;
+BEGIN
+ -- Only one worker sweeps at a time. Claims and queue insertion share a transaction.
+ IF NOT pg_try_advisory_xact_lock(72004264) THEN RETURN '{}'::jsonb; END IF;
+ WITH due AS (
+   SELECT s.id FROM public.checkout_sessions s WHERE s.state='awaiting_payment' AND s.expires_at<=now()
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type='commerce.expire'
+      AND j.status IN ('queued','retry','running') AND j.payload->>'checkoutId'=s.id::text)
+   ORDER BY s.expires_at,s.id LIMIT 20
+ )
+ INSERT INTO public.background_jobs(job_type,payload) SELECT 'commerce.expire',jsonb_build_object('checkoutId',id) FROM due;
+ GET DIAGNOSTICS checkouts=ROW_COUNT;
+ WITH due AS (
+   SELECT p.id FROM public.payments p WHERE p.provider='razorpay' AND p.source_domain='product_order'
+    AND p.intent_state IN ('creating','ready') AND p.status IN ('created','pending')
+    AND p.created_at<=now()-interval '2 minutes' AND p.created_at>now()-interval '2 days'
+    AND COALESCE(p.commerce_reconcile_after,p.created_at)<=now()
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type IN ('commerce.payment_refresh','commerce.payment_intent')
+      AND j.status IN ('queued','retry','running') AND j.payload->>'paymentId'=p.id::text)
+   ORDER BY COALESCE(p.commerce_reconcile_after,p.created_at),p.id LIMIT 25 FOR UPDATE OF p SKIP LOCKED
+ ), claimed AS (
+   UPDATE public.payments p SET commerce_reconcile_after=now()+interval '10 minutes' FROM due WHERE p.id=due.id
+   RETURNING p.id,p.intent_state
+ )
+ INSERT INTO public.background_jobs(job_type,payload)
+ SELECT CASE WHEN intent_state='creating' THEN 'commerce.payment_intent' ELSE 'commerce.payment_refresh' END,
+   jsonb_build_object('paymentId',id) FROM claimed;
+ GET DIAGNOSTICS intents=ROW_COUNT;
+ WITH due AS (
+   SELECT r.id FROM public.refunds r WHERE r.commerce_key IS NOT NULL AND r.status='processing'
+    AND COALESCE(r.commerce_reconcile_after,r.updated_at)<=now() AND r.created_at>now()-interval '14 days'
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type='commerce.refund'
+      AND j.status IN ('queued','retry','running') AND j.payload->>'refundId'=r.id::text)
+   ORDER BY COALESCE(r.commerce_reconcile_after,r.updated_at),r.id LIMIT 25 FOR UPDATE OF r SKIP LOCKED
+ ), claimed AS (
+   UPDATE public.refunds r SET commerce_reconcile_after=now()+interval '30 minutes' FROM due WHERE r.id=due.id RETURNING r.id
+ )
+ INSERT INTO public.background_jobs(job_type,payload) SELECT 'commerce.refund',jsonb_build_object('refundId',id) FROM claimed;
+ GET DIAGNOSTICS refunds_seen=ROW_COUNT;
+ WITH failures_due AS (
+   SELECT j.id,j.job_type,
+    COALESCE(CASE WHEN j.job_type IN ('commerce.payment_refresh','commerce.payment_intent') THEN (j.payload->>'paymentId')::uuid END,r.payment_id) AS payment_id
+   FROM public.background_jobs j LEFT JOIN public.refunds r ON j.job_type='commerce.refund' AND r.id=(j.payload->>'refundId')::uuid
+   WHERE j.status='dead_letter' AND j.job_type IN ('commerce.payment_webhook','commerce.payment_intent','commerce.refund','commerce.payment_refresh')
+    AND NOT EXISTS(SELECT 1 FROM public.payment_reconciliation_records pr WHERE pr.exception_key='job:'||j.id::text)
+   ORDER BY j.updated_at,j.id LIMIT 50
+ )
+ INSERT INTO public.payment_reconciliation_records(reconciliation_date,provider,payment_id,expected_minor,reported_minor,status,notes,exception_key)
+ SELECT current_date,'razorpay',f.payment_id,COALESCE(p.amount_minor,0),0,'discrepancy','Worker reached retry limit for '||f.job_type,'job:'||f.id
+ FROM failures_due f LEFT JOIN public.payments p ON p.id=f.payment_id ON CONFLICT(exception_key) DO NOTHING;
+ GET DIAGNOSTICS failures=ROW_COUNT;
+ RETURN jsonb_build_object('expiredCheckouts',checkouts,'paymentChecks',intents,'refundChecks',refunds_seen,'deadLetters',failures);
+END $$;
+
+CREATE FUNCTION public.commerce_payment_poll_reference(p_id uuid) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT p.provider_order_id FROM public.payments p WHERE p.id=p_id AND p.provider='razorpay'
+   AND p.source_domain='product_order' AND p.intent_state='ready' AND p.status='pending'
+$$;
+
+REVOKE ALL ON FUNCTION public.commerce_schedule_reconciliation(),public.commerce_payment_poll_reference(uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   GRANT EXECUTE ON FUNCTION public.commerce_schedule_reconciliation(),public.commerce_payment_poll_reference(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0021_commerce_reconciliation.sql
+
+-- >>> BEGIN MIGRATION: 0022_commerce_finance.sql
+ALTER TABLE public.commission_rules
+ ADD COLUMN vendor_id uuid REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ ADD COLUMN marketplace_product_id uuid REFERENCES public.products(id) ON DELETE RESTRICT,
+ ADD COLUMN commerce_base text CHECK(commerce_base IN ('discounted_merchandise_inclusive','discounted_merchandise_ex_tax')),
+ ADD COLUMN commerce_tax_bps integer CHECK(commerce_tax_bps BETWEEN 0 AND 10000),
+ ADD COLUMN vendor_keeps_shipping boolean;
+CREATE INDEX commerce_commission_rule_scope ON public.commission_rules(domain,effective_from DESC,id)
+ WHERE is_active AND commerce_base IS NOT NULL;
+
+CREATE TABLE public.commerce_cod_evidence (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vendor_order_id uuid NOT NULL UNIQUE REFERENCES public.vendor_orders(id),
+ amount_minor bigint NOT NULL CHECK(amount_minor>=0), collection_reference text NOT NULL UNIQUE,
+ remittance_reference text UNIQUE, collected_by uuid NOT NULL REFERENCES public.profiles(id),
+ remitted_by uuid REFERENCES public.profiles(id), collected_at timestamptz NOT NULL DEFAULT now(), remitted_at timestamptz,
+ CHECK ((remitted_at IS NULL)=(remittance_reference IS NULL))
+);
+CREATE TABLE public.commerce_vendor_earnings (
+ vendor_order_id uuid PRIMARY KEY REFERENCES public.vendor_orders(id),
+ commission_id uuid NOT NULL UNIQUE REFERENCES public.commissions(id),
+ gross_minor bigint NOT NULL CHECK(gross_minor>=0), merchandise_refunds_minor bigint NOT NULL CHECK(merchandise_refunds_minor>=0),
+ base_minor bigint NOT NULL CHECK(base_minor>=0), fee_minor bigint NOT NULL CHECK(fee_minor>=0),
+ tax_minor bigint NOT NULL CHECK(tax_minor>=0), payable_minor bigint NOT NULL CHECK(payable_minor>=0),
+ items jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK(gross_minor=fee_minor+tax_minor+payable_minor)
+);
+CREATE TRIGGER trg_commerce_earning_immutable BEFORE UPDATE OR DELETE ON public.commerce_vendor_earnings
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TABLE public.commerce_settlement_approvals (
+ settlement_id uuid PRIMARY KEY REFERENCES public.settlements(id),
+ vendor_order_id uuid NOT NULL UNIQUE REFERENCES public.vendor_orders(id),
+ prepared_by uuid NOT NULL REFERENCES public.profiles(id),
+ approved_by uuid REFERENCES public.profiles(id),
+ created_at timestamptz NOT NULL DEFAULT now(),approved_at timestamptz,
+ CHECK(prepared_by IS DISTINCT FROM approved_by)
+);
+
+CREATE FUNCTION public.commerce_store_commission_rule(p_actor uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved public.commission_rules;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ IF (p->>'until')::timestamptz <= (p->>'from')::timestamptz THEN
+   RAISE EXCEPTION 'Commission dates do not form a valid interval.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.commission_rules(domain,category_id,vendor_id,marketplace_product_id,rate_bps,flat_fee_minor,effective_from,
+   effective_until,commerce_base,commerce_tax_bps,vendor_keeps_shipping)
+ VALUES('marketplace',(p->>'categoryId')::uuid,(p->>'vendorId')::uuid,(p->>'productId')::uuid,(p->>'rateBps')::int,
+   (p->>'flatMinor')::bigint,(p->>'from')::timestamptz,(p->>'until')::timestamptz,p->>'base',(p->>'taxBps')::int,
+   (p->>'vendorKeepsShipping')::boolean) RETURNING * INTO saved;
+ PERFORM public.identity_audit(p_actor,'commerce.commission.configured','commission_rule',saved.id,p_request);
+ RETURN to_jsonb(saved)||jsonb_build_object('flat_fee_minor',saved.flat_fee_minor::text);
+END $$;
+
+CREATE FUNCTION public.commerce_freeze_commission() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE chosen public.commission_rules; product uuid; category uuid; seller uuid;
+BEGIN
+ IF NEW.inventory_id IS NULL THEN RETURN NEW; END IF;
+ SELECT p.id,p.category_id,vo.vendor_id INTO product,category,seller FROM public.vendor_orders vo
+ JOIN public.product_variants pv ON pv.id=NEW.variant_id JOIN public.products p ON p.id=pv.product_id WHERE vo.id=NEW.vendor_order_id;
+ SELECT * INTO chosen FROM public.commission_rules c
+ WHERE c.domain='marketplace' AND c.is_active AND c.commerce_base IS NOT NULL
+  AND (c.vendor_id IS NULL OR c.vendor_id=seller) AND (c.category_id IS NULL OR c.category_id=category)
+  AND (c.marketplace_product_id IS NULL OR c.marketplace_product_id=product)
+  AND c.effective_from<=now() AND (c.effective_until IS NULL OR c.effective_until>now())
+ ORDER BY (c.marketplace_product_id IS NOT NULL) DESC,(c.vendor_id IS NOT NULL) DESC,
+   (c.category_id IS NOT NULL) DESC,c.effective_from DESC,c.created_at DESC,c.id DESC LIMIT 1;
+ IF FOUND THEN
+   NEW.commerce_snapshot:=NEW.commerce_snapshot||jsonb_build_object('commissionRule',jsonb_build_object('id',chosen.id,
+     'rateBps',chosen.rate_bps,'flatMinor',chosen.flat_fee_minor::text,'base',chosen.commerce_base,
+     'taxBps',chosen.commerce_tax_bps,'vendorKeepsShipping',chosen.vendor_keeps_shipping));
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_commerce_freeze_commission BEFORE INSERT ON public.order_items
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_freeze_commission();
+
+CREATE FUNCTION public.commerce_cod_record(p_actor uuid,p_child uuid,p_action text,p_reference text,p_amount bigint,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; pay public.payments; entry public.commerce_cod_evidence;
+ expected bigint; remitted bigint; complete boolean;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id AND checkout_session_id IS NOT NULL AND payment_method='cod' FOR UPDATE;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ IF parent.id IS NULL OR child.status<>'delivered' THEN
+   RAISE EXCEPTION 'Collection and remittance require a delivered COD vendor order.' USING ERRCODE='TP409';
+ END IF;
+ SELECT * INTO pay FROM public.payments WHERE source_domain='product_order' AND source_id=parent.id AND provider='cash_on_delivery' FOR UPDATE;
+ SELECT COALESCE(SUM(i.line_total_minor),0) INTO expected FROM public.order_items i WHERE i.vendor_order_id=p_child AND i.cancelled_at IS NULL;
+ IF p_amount<>expected THEN RAISE EXCEPTION 'COD evidence must match the remaining vendor order amount.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO entry FROM public.commerce_cod_evidence WHERE vendor_order_id=p_child FOR UPDATE;
+ IF p_action='collection' THEN
+   IF entry.id IS NULL THEN
+     INSERT INTO public.commerce_cod_evidence(vendor_order_id,amount_minor,collection_reference,collected_by)
+     VALUES(p_child,p_amount,p_reference,p_actor) RETURNING * INTO entry;
+     PERFORM public.identity_audit(p_actor,'commerce.cod.collected','vendor_order',p_child,p_request);
+   ELSIF entry.collection_reference<>p_reference THEN
+     RAISE EXCEPTION 'A different collection reference is already recorded.' USING ERRCODE='TP409';
+   END IF;
+ ELSIF p_action='remittance' THEN
+   IF entry.id IS NULL OR entry.collected_by=p_actor THEN
+     RAISE EXCEPTION 'Remittance requires collection evidence and a second finance operator.' USING ERRCODE='TP409';
+   END IF;
+   IF entry.remitted_at IS NULL THEN
+     UPDATE public.commerce_cod_evidence SET remitted_at=now(),remittance_reference=p_reference,remitted_by=p_actor
+      WHERE id=entry.id RETURNING * INTO entry;
+     PERFORM public.commerce_post_ledger('capture',entry.id,p_amount,'escrow_holding','customer_receivable',parent.user_id,NULL);
+     PERFORM public.identity_audit(p_actor,'commerce.cod.remitted','vendor_order',p_child,p_request);
+   ELSIF entry.remittance_reference<>p_reference THEN
+     RAISE EXCEPTION 'A different remittance reference is already recorded.' USING ERRCODE='TP409';
+   END IF;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ SELECT COALESCE(SUM(e.amount_minor) FILTER(WHERE e.remitted_at IS NOT NULL),0),
+   bool_and(v.status='cancelled' OR e.remitted_at IS NOT NULL)
+ INTO remitted,complete FROM public.vendor_orders v LEFT JOIN public.commerce_cod_evidence e ON e.vendor_order_id=v.id WHERE v.order_id=parent.id;
+ UPDATE public.payments SET cod_collected_minor=(SELECT COALESCE(SUM(e.amount_minor),0) FROM public.commerce_cod_evidence e
+   JOIN public.vendor_orders v ON v.id=e.vendor_order_id WHERE v.order_id=parent.id),
+   status=CASE WHEN complete THEN 'captured' ELSE 'pending' END,captured_at=CASE WHEN complete THEN COALESCE(captured_at,now()) END
+ WHERE id=pay.id;
+ RETURN jsonb_build_object('id',entry.id,'status',CASE WHEN entry.remitted_at IS NULL THEN 'remittance_pending' ELSE 'remitted' END,
+   'remittedMinor',remitted::text);
+END $$;
+
+CREATE FUNCTION public.commerce_prepare_settlement(p_actor uuid,p_child uuid,p_reason text,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; partner_org uuid; item public.order_items; rule jsonb; details jsonb:='[]';
+ gross bigint:=0; fee bigint:=0; tax bigint:=0; base bigint:=0; all_refunds bigint:=0; line_gross bigint; line_fee bigint;
+ line_tax bigint; line_base bigint; line_refund bigint; line_shipping bigint; earnings public.commerce_vendor_earnings;
+ settlement public.settlements; commission uuid; transaction_id uuid; source_reference uuid;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id AND checkout_session_id IS NOT NULL FOR UPDATE;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ SELECT s.* INTO settlement FROM public.settlements s JOIN public.commerce_settlement_approvals a ON a.settlement_id=s.id
+  WHERE a.vendor_order_id=p_child;
+ IF FOUND THEN RETURN jsonb_build_object('id',settlement.id,'status',settlement.status); END IF;
+ IF parent.id IS NULL OR child.status<>'delivered' OR child.delivered_at IS NULL
+  OR (parent.payment_method='online' AND NOT EXISTS(SELECT 1 FROM public.commerce_captures WHERE order_id=parent.id AND applied))
+  OR (parent.payment_method='cod' AND NOT EXISTS(SELECT 1 FROM public.commerce_cod_evidence WHERE vendor_order_id=p_child AND remitted_at IS NOT NULL))
+  OR EXISTS(SELECT 1 FROM public.return_requests WHERE vendor_order_id=p_child AND status NOT IN ('rejected','resolved'))
+  OR EXISTS(SELECT 1 FROM public.disputes WHERE ((entity_type='order' AND entity_id=parent.id) OR (entity_type='vendor_order' AND entity_id=p_child))
+    AND status IN ('open','investigating'))
+  OR EXISTS(SELECT 1 FROM public.payment_reconciliation_records r JOIN public.payments p ON p.id=r.payment_id
+    WHERE p.source_domain='product_order' AND p.source_id=parent.id AND r.status='discrepancy')
+  OR EXISTS(SELECT 1 FROM public.refunds r JOIN public.order_items i ON i.id=r.order_item_id
+    WHERE i.vendor_order_id=p_child AND r.status IN ('initiated','processing','failed'))
+ THEN RAISE EXCEPTION 'Fulfillment, payment, returns or reconciliation still require review.' USING ERRCODE='TP409'; END IF;
+ SELECT organization_id INTO partner_org FROM public.vendors WHERE id=child.vendor_id;
+ FOR item IN SELECT * FROM public.order_items WHERE vendor_order_id=p_child AND cancelled_at IS NULL ORDER BY id LOOP
+   rule:=item.commerce_snapshot->'commissionRule';
+   IF rule IS NULL OR child.delivered_at+make_interval(days=>COALESCE((item.commerce_snapshot->>'return_days')::int,0))>=now() THEN
+     RAISE EXCEPTION 'Every line needs a frozen commission policy and a closed return window.' USING ERRCODE='TP409';
+   END IF;
+   SELECT COALESCE(SUM(amount_minor),0) INTO line_refund FROM public.refunds WHERE order_item_id=item.id AND status='processed';
+   line_gross:=GREATEST(0,(item.commerce_snapshot->>'subtotalMinor')::bigint-(item.commerce_snapshot->>'discountMinor')::bigint-line_refund);
+   line_shipping:=CASE WHEN (rule->>'vendorKeepsShipping')::boolean THEN (item.commerce_snapshot->>'shippingMinor')::bigint ELSE 0 END;
+   line_base:=CASE rule->>'base' WHEN 'discounted_merchandise_ex_tax' THEN round(line_gross::numeric*10000/(10000+item.tax_rate_bps))::bigint ELSE line_gross END;
+   line_fee:=CASE WHEN line_base>0 THEN round(line_base::numeric*(rule->>'rateBps')::int/10000)::bigint+(rule->>'flatMinor')::bigint ELSE 0 END;
+   line_tax:=round(line_fee::numeric*(rule->>'taxBps')::int/10000)::bigint;
+   IF line_fee+line_tax>line_gross+line_shipping THEN
+     RAISE EXCEPTION 'Commission and tax exceed proceeds for a settlement line.' USING ERRCODE='TP409';
+   END IF;
+   gross:=gross+line_gross+line_shipping; fee:=fee+line_fee; tax:=tax+line_tax; base:=base+line_base; all_refunds:=all_refunds+line_refund;
+   details:=details||jsonb_build_array(jsonb_build_object('itemId',item.id,'rule',rule,'baseMinor',line_base::text,'refundMinor',line_refund::text,
+     'grossMinor',(line_gross+line_shipping)::text,'feeMinor',line_fee::text,'taxMinor',line_tax::text));
+ END LOOP;
+ IF jsonb_array_length(details)=0 THEN RAISE EXCEPTION 'There are no eligible delivered lines.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.commissions(source_type,source_id,gross_amount_minor,commission_minor,tax_on_commission_minor,net_partner_minor)
+ VALUES('vendor_order',p_child,gross,fee,tax,gross-fee-tax) RETURNING id INTO commission;
+ INSERT INTO public.commerce_vendor_earnings(vendor_order_id,commission_id,gross_minor,merchandise_refunds_minor,base_minor,fee_minor,tax_minor,payable_minor,items)
+ VALUES(p_child,commission,gross,all_refunds,base,fee,tax,gross-fee-tax,details) RETURNING * INTO earnings;
+ IF gross>0 THEN
+   INSERT INTO public.commerce_ledger_transactions(kind,reference_id) VALUES('commission',commission) RETURNING id INTO transaction_id;
+   source_reference:=commission;
+   INSERT INTO public.financial_ledger_entries(entry_group_id,account_type,direction,amount_minor,reference_type,reference_id,description,owner_organization_id)
+   SELECT transaction_id,l.account,l.direction,l.amount,'commerce.commission',source_reference,'Delivered vendor earnings',partner_org
+   FROM (VALUES('customer_receivable','debit',gross),('vendor_payable','credit',earnings.payable_minor),
+      ('platform_commission','credit',fee),('tax_payable','credit',tax)) l(account,direction,amount) WHERE l.amount>0;
+ END IF;
+ INSERT INTO public.settlements(partner_type,partner_organization_id,gross_minor,deductions_minor,net_payout_minor)
+ VALUES('vendor',partner_org,gross,fee+tax,earnings.payable_minor) RETURNING * INTO settlement;
+ INSERT INTO public.settlement_items(settlement_id,commission_id,amount_minor) VALUES(settlement.id,commission,earnings.payable_minor);
+ INSERT INTO public.commerce_settlement_approvals(settlement_id,vendor_order_id,prepared_by) VALUES(settlement.id,p_child,p_actor);
+ PERFORM public.identity_audit(p_actor,'commerce.settlement.prepared','settlement',settlement.id,p_request,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',settlement.id,'status',settlement.status,'payableMinor',earnings.payable_minor::text);
+END $$;
+
+CREATE FUNCTION public.commerce_approve_settlement(p_actor uuid,p_settlement uuid,p_reason text,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE approval public.commerce_settlement_approvals; settlement public.settlements;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO approval FROM public.commerce_settlement_approvals WHERE settlement_id=p_settlement FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF approval.prepared_by=p_actor THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO settlement FROM public.settlements WHERE id=p_settlement FOR UPDATE;
+ IF settlement.status='pending' THEN
+   UPDATE public.settlements SET status='approved' WHERE id=p_settlement RETURNING * INTO settlement;
+   UPDATE public.commerce_settlement_approvals SET approved_by=p_actor,approved_at=now() WHERE settlement_id=p_settlement;
+   PERFORM public.identity_audit(p_actor,'commerce.settlement.approved','settlement',p_settlement,p_request,jsonb_build_object('reason',p_reason));
+   INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+    SELECT o.owner_user_id,'order','Settlement approved','Open your seller workspace to view the statement.',
+      '/identity/vendor/orders',jsonb_build_object('settlementId',p_settlement)
+    FROM public.organizations o WHERE o.id=settlement.partner_organization_id;
+ END IF;
+ RETURN jsonb_build_object('id',p_settlement,'status',settlement.status);
+END $$;
+
+ALTER TABLE public.commerce_cod_evidence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_vendor_earnings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_settlement_approvals ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.commerce_cod_evidence,public.commerce_vendor_earnings,public.commerce_settlement_approvals,public.commission_rules
+ FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.commerce_freeze_commission(),public.commerce_store_commission_rule(uuid,jsonb,text),
+ public.commerce_cod_record(uuid,uuid,text,text,bigint,text),public.commerce_prepare_settlement(uuid,uuid,text,text),
+ public.commerce_approve_settlement(uuid,uuid,text,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT SELECT ON public.commerce_vendor_earnings,public.commerce_settlement_approvals,public.commerce_cod_evidence,
+     public.commission_rules,public.settlements TO tailorpath_api;
+   GRANT EXECUTE ON FUNCTION public.commerce_store_commission_rule(uuid,jsonb,text),public.commerce_cod_record(uuid,uuid,text,text,bigint,text),
+     public.commerce_prepare_settlement(uuid,uuid,text,text),public.commerce_approve_settlement(uuid,uuid,text,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0022_commerce_finance.sql
+
+-- >>> BEGIN MIGRATION: 0023_commerce_invoices.sql
+CREATE TABLE public.commerce_invoice_issuers (
+ vendor_id uuid PRIMARY KEY REFERENCES public.vendors(id) ON DELETE RESTRICT,
+ legal_name text NOT NULL, billing_address text NOT NULL, gstin text NOT NULL CHECK(gstin ~ '^[0-9A-Z]{15}$'),
+ state_code text NOT NULL CHECK(state_code ~ '^[0-9]{2}$' AND left(gstin,2)=state_code),
+ shipping_sac text NOT NULL CHECK(shipping_sac ~ '^[0-9]{6}$'),
+ approved_by uuid NOT NULL REFERENCES public.profiles(id), active boolean NOT NULL DEFAULT false,
+ approved_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.commerce_invoice_counters (
+ gstin text NOT NULL, fiscal_year int NOT NULL, kind text NOT NULL, next_sequence int NOT NULL CHECK(next_sequence BETWEEN 2 AND 100000000),
+ PRIMARY KEY(gstin,fiscal_year,kind)
+);
+CREATE TABLE public.commerce_invoice_documents (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), vendor_order_id uuid NOT NULL REFERENCES public.vendor_orders(id) ON DELETE RESTRICT,
+ kind text NOT NULL CHECK(kind IN ('invoice','credit_note')), document_number text NOT NULL CHECK(length(document_number)<=16),
+ gstin text NOT NULL, fiscal_year int NOT NULL, document_date date NOT NULL,
+ original_invoice_id uuid REFERENCES public.commerce_invoice_documents(id) ON DELETE RESTRICT,
+ source_refund_id uuid UNIQUE REFERENCES public.refunds(id) ON DELETE RESTRICT,
+ status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','ready')), snapshot jsonb NOT NULL,
+ storage_path text GENERATED ALWAYS AS (vendor_order_id::text||'/'||id::text||'.pdf') STORED,
+ created_at timestamptz NOT NULL DEFAULT now(), ready_at timestamptz,
+ UNIQUE(gstin,fiscal_year,document_number),
+ CHECK((kind='credit_note')=(source_refund_id IS NOT NULL AND original_invoice_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX commerce_one_invoice_per_vendor_order ON public.commerce_invoice_documents(vendor_order_id) WHERE kind='invoice';
+
+CREATE FUNCTION public.commerce_lock_issued_document() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF TG_OP='UPDATE' AND OLD.status='queued' AND NEW.status='ready' AND NEW.ready_at IS NOT NULL THEN
+   -- Generated columns are unavailable in BEFORE triggers. They are determined by the immutable IDs.
+   IF (to_jsonb(NEW)-'storage_path'-'status'-'ready_at')=(to_jsonb(OLD)-'storage_path'-'status'-'ready_at') THEN RETURN NEW; END IF;
+ END IF;
+ RAISE EXCEPTION 'Issued commerce documents are immutable' USING ERRCODE='23514';
+END $$;
+CREATE TRIGGER trg_commerce_document_immutable BEFORE UPDATE OR DELETE ON public.commerce_invoice_documents
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_lock_issued_document();
+
+CREATE FUNCTION public.commerce_save_invoice_issuer(p_actor uuid,p_vendor uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE issuer public.commerce_invoice_issuers;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ INSERT INTO public.commerce_invoice_issuers(vendor_id,legal_name,billing_address,gstin,state_code,shipping_sac,approved_by,active)
+ VALUES(p_vendor,p->>'legalName',p->>'billingAddress',p->>'gstin',p->>'stateCode',p->>'shippingSac',p_actor,(p->>'active')::boolean)
+ ON CONFLICT(vendor_id) DO UPDATE SET legal_name=EXCLUDED.legal_name,billing_address=EXCLUDED.billing_address,gstin=EXCLUDED.gstin,
+   state_code=EXCLUDED.state_code,shipping_sac=EXCLUDED.shipping_sac,approved_by=p_actor,active=EXCLUDED.active,approved_at=now()
+ RETURNING * INTO issuer;
+ PERFORM public.identity_audit(p_actor,'commerce.invoice.issuer','vendor',p_vendor,p_request);
+ RETURN to_jsonb(issuer)-'approved_by';
+END $$;
+
+CREATE FUNCTION public.commerce_document_line(p_line jsonb,p_place text,p_supplier text) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,public AS $$
+ SELECT p_line||jsonb_build_object('cgstMinor',CASE WHEN p_place=p_supplier THEN (p_line->>'taxMinor')::bigint/2 ELSE 0 END::text,
+  'sgstMinor',CASE WHEN p_place=p_supplier THEN ((p_line->>'taxMinor')::bigint+1)/2 ELSE 0 END::text,
+  'igstMinor',CASE WHEN p_place<>p_supplier THEN (p_line->>'taxMinor')::bigint ELSE 0 END::text)
+$$;
+
+CREATE FUNCTION public.commerce_queue_document(p_actor uuid,p_child uuid,p_refund uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; issuer public.commerce_invoice_issuers; doc public.commerce_invoice_documents;
+ original public.commerce_invoice_documents; line public.order_items; refund public.refunds; refunded_quantity numeric;
+ lines jsonb:='[]'; detail jsonb; source_line jsonb; buyer jsonb; supply text; supplier text; seller jsonb; place text;
+ today date:=(now() AT TIME ZONE 'Asia/Kolkata')::date; fiscal int; sequence int; doc_kind text; number text;
+ unit bigint; gross bigint; tax bigint; discount bigint; merchandise bigint; shipping bigint; shipping_tax bigint;
+ already_credited bigint; tax_before bigint; tax_after bigint;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id AND checkout_session_id IS NOT NULL FOR UPDATE;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ IF parent.id IS NULL OR child.status NOT IN ('packed','ready_for_pickup','shipped','out_for_delivery','delivered','delivery_failed','returned_to_origin') THEN
+   RAISE EXCEPTION 'Invoice issuance requires a packed or dispatched marketplace order.' USING ERRCODE='TP409';
+ END IF;
+ SELECT * INTO original FROM public.commerce_invoice_documents WHERE vendor_order_id=p_child AND kind='invoice' FOR UPDATE;
+ IF p_refund IS NULL THEN
+   IF FOUND THEN RETURN jsonb_build_object('id',original.id,'status',original.status); END IF;
+   SELECT * INTO issuer FROM public.commerce_invoice_issuers WHERE vendor_id=child.vendor_id AND active FOR SHARE;
+   IF NOT FOUND THEN RAISE EXCEPTION 'The seller needs an approved GST invoice issuer.' USING ERRCODE='TP409'; END IF;
+   doc_kind:='invoice';seller:=to_jsonb(issuer)-'approved_by'-'active'-'approved_at';supplier:=issuer.state_code;
+   buyer:=p->'billing';supply:=p->>'placeCode';place:=p->>'placeName';
+   IF buyer IS NULL OR supply IS NULL OR place IS NULL THEN RAISE invalid_parameter_value; END IF;
+   FOR line IN SELECT * FROM public.order_items WHERE vendor_order_id=p_child AND cancelled_at IS NULL ORDER BY id LOOP
+     IF COALESCE(line.commerce_snapshot->>'hsn_code','') !~ '^[0-9]{4,8}$' THEN
+       RAISE EXCEPTION 'Every issued line requires a configured HSN.' USING ERRCODE='TP409';
+     END IF;
+     unit:=line.unit_price_minor;gross:=(line.commerce_snapshot->>'subtotalMinor')::bigint;
+     discount:=(line.commerce_snapshot->>'discountMinor')::bigint;merchandise:=gross-discount;
+     tax:=round(merchandise::numeric*line.tax_rate_bps/(10000+line.tax_rate_bps))::bigint;
+     detail:=jsonb_build_object('itemId',line.id,'description',line.title_snapshot,'hsn',line.commerce_snapshot->>'hsn_code',
+       'quantity',line.quantity::text,'unit',line.commerce_snapshot->>'sell_unit','unitMinor',unit::text,'discountMinor',discount::text,
+       'rateBps',line.tax_rate_bps,'totalMinor',merchandise::text,'taxMinor',tax::text,'taxableMinor',(merchandise-tax)::text);
+     lines:=lines||jsonb_build_array(public.commerce_document_line(detail,supply,supplier));
+     shipping:=(line.commerce_snapshot->>'shippingMinor')::bigint;
+     IF shipping>0 THEN
+       shipping_tax:=line.tax_minor-tax;
+       detail:=jsonb_build_object('description','Delivery allocation','hsn',issuer.shipping_sac,'quantity','1','unit','service',
+         'unitMinor',shipping::text,'discountMinor','0','rateBps',(line.commerce_snapshot->>'shipping_tax_bps')::int,
+         'totalMinor',shipping::text,'taxMinor',shipping_tax::text,'taxableMinor',(shipping-shipping_tax)::text);
+       lines:=lines||jsonb_build_array(public.commerce_document_line(detail,supply,supplier));
+     END IF;
+   END LOOP;
+ ELSE
+   IF original.status IS DISTINCT FROM 'ready' THEN
+     RAISE EXCEPTION 'A credit note requires the original issued invoice.' USING ERRCODE='TP409';
+   END IF;
+   SELECT * INTO doc FROM public.commerce_invoice_documents WHERE source_refund_id=p_refund AND vendor_order_id=p_child;
+   IF FOUND THEN RETURN jsonb_build_object('id',doc.id,'status',doc.status); END IF;
+   SELECT r.* INTO refund FROM public.refunds r JOIN public.order_items i ON i.id=r.order_item_id
+    WHERE r.id=p_refund AND r.status='processed' AND r.return_request_id IS NOT NULL AND i.vendor_order_id=p_child;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   SELECT quantity INTO refunded_quantity FROM public.return_items WHERE return_request_id=refund.return_request_id AND order_item_id=refund.order_item_id;
+   SELECT r INTO source_line FROM jsonb_array_elements(original.snapshot->'lines') r WHERE r->>'itemId'=refund.order_item_id::text;
+   IF source_line IS NULL OR refunded_quantity IS NULL THEN RAISE EXCEPTION 'Refund does not match an original invoice line.' USING ERRCODE='TP409'; END IF;
+   SELECT COALESCE(SUM((l->>'totalMinor')::bigint),0) INTO already_credited
+     FROM public.commerce_invoice_documents d CROSS JOIN LATERAL jsonb_array_elements(d.snapshot->'lines') l
+     WHERE d.original_invoice_id=original.id AND l->>'itemId'=refund.order_item_id::text;
+   gross:=(source_line->>'totalMinor')::bigint;
+   IF already_credited+refund.amount_minor>gross OR gross=0 THEN
+     RAISE EXCEPTION 'Credit notes cannot exceed the original invoiced line.' USING ERRCODE='TP409';
+   END IF;
+   doc_kind:='credit_note';seller:=original.snapshot->'seller';buyer:=original.snapshot->'billing';
+   supplier:=seller->>'state_code';supply:=original.snapshot->>'placeCode';place:=original.snapshot->>'placeName';
+   tax_before:=floor((source_line->>'taxMinor')::numeric*already_credited/gross)::bigint;
+   tax_after:=floor((source_line->>'taxMinor')::numeric*(already_credited+refund.amount_minor)/gross)::bigint;
+   tax:=tax_after-tax_before;
+   detail:=source_line||jsonb_build_object('quantity',refunded_quantity::text,'discountMinor','0','totalMinor',refund.amount_minor::text,
+     'taxMinor',tax::text,'taxableMinor',(refund.amount_minor-tax)::text,'currency','INR');
+   IF supply=supplier THEN
+     detail:=detail||jsonb_build_object('cgstMinor',(tax_after/2-tax_before/2)::text,'sgstMinor',(tax-(tax_after/2-tax_before/2))::text,'igstMinor','0');
+   ELSE detail:=public.commerce_document_line(detail,supply,supplier); END IF;
+   lines:=jsonb_build_array(detail);
+ END IF;
+ IF jsonb_array_length(lines)=0 THEN RAISE EXCEPTION 'There are no lines to issue.' USING ERRCODE='TP409'; END IF;
+ fiscal:=extract(year FROM (today-interval '3 months'))::int;
+ INSERT INTO public.commerce_invoice_counters(gstin,fiscal_year,kind,next_sequence) VALUES(seller->>'gstin',fiscal,doc_kind,2)
+ ON CONFLICT(gstin,fiscal_year,kind) DO UPDATE SET next_sequence=public.commerce_invoice_counters.next_sequence+1
+ RETURNING next_sequence-1 INTO sequence;
+ number:=(CASE doc_kind WHEN 'invoice' THEN 'I' ELSE 'C' END)||fiscal||'-'||lpad(sequence::text,8,'0');
+ INSERT INTO public.commerce_invoice_documents(vendor_order_id,kind,document_number,gstin,fiscal_year,document_date,original_invoice_id,source_refund_id,snapshot)
+ VALUES(p_child,doc_kind,number,seller->>'gstin',fiscal,today,original.id,p_refund,
+   jsonb_build_object('seller',seller,'billing',buyer,'shipping',parent.shipping_address_snapshot,'placeCode',supply,'placeName',place,
+    'currency','INR','lines',lines,'originalNumber',original.document_number,'originalDate',original.document_date,'orderNumber',parent.order_number))
+ RETURNING * INTO doc;
+ INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.invoice',jsonb_build_object('documentId',doc.id));
+ PERFORM public.identity_audit(p_actor,'commerce.document.queued','commerce_invoice_document',doc.id,p_request);
+ RETURN jsonb_build_object('id',doc.id,'status',doc.status);
+END $$;
+
+CREATE FUNCTION public.commerce_invoice_job(p_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT snapshot||jsonb_build_object('number',document_number,'date',document_date,'kind',kind,'path',storage_path)
+ FROM public.commerce_invoice_documents WHERE id=p_id AND status='queued'
+$$;
+CREATE FUNCTION public.commerce_invoice_completed(p_id uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ UPDATE public.commerce_invoice_documents SET status='ready',ready_at=now() WHERE id=p_id AND status='queued';
+END $$;
+
+ALTER TABLE public.commerce_invoice_issuers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_invoice_counters ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commerce_invoice_documents ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.commerce_invoice_issuers,public.commerce_invoice_counters,public.commerce_invoice_documents FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.commerce_lock_issued_document(),public.commerce_save_invoice_issuer(uuid,uuid,jsonb,text),
+ public.commerce_document_line(jsonb,text,text),public.commerce_queue_document(uuid,uuid,uuid,jsonb,text),
+ public.commerce_invoice_job(uuid),public.commerce_invoice_completed(uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT SELECT ON public.commerce_invoice_documents TO tailorpath_api;
+   GRANT EXECUTE ON FUNCTION public.commerce_save_invoice_issuer(uuid,uuid,jsonb,text),public.commerce_queue_document(uuid,uuid,uuid,jsonb,text)
+    TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   GRANT EXECUTE ON FUNCTION public.commerce_invoice_job(uuid),public.commerce_invoice_completed(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0023_commerce_invoices.sql
+
+-- >>> BEGIN MIGRATION: 0024_commerce_returns_and_provider_events.sql
+ALTER TABLE public.return_requests DROP CONSTRAINT return_requests_status_check;
+ALTER TABLE public.return_requests ADD CONSTRAINT return_requests_status_check
+ CHECK (status IN ('requested','under_review','approved','rejected','pickup_scheduled','received','inspected','refund_initiated',
+ 'replacement_shipped','resolved'));
+
+CREATE TABLE public.commerce_replacement_shipments (
+ return_id uuid PRIMARY KEY REFERENCES public.return_requests(id) ON DELETE RESTRICT,
+ inventory_id uuid NOT NULL REFERENCES public.inventories(id),
+ stock_quantity numeric NOT NULL CHECK(stock_quantity>0),
+ carrier text NOT NULL,tracking_number text NOT NULL,dispatched_by uuid NOT NULL REFERENCES public.profiles(id),
+ shipped_at timestamptz NOT NULL DEFAULT now(),delivered_at timestamptz,delivery_reference text,
+ UNIQUE(carrier,tracking_number)
+);
+ALTER TABLE public.commerce_replacement_shipments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.commerce_replacement_shipments FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.commerce_replace_order_item(p_actor uuid,p_org uuid,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rec public.return_requests; parent public.orders; item public.order_items; evidence public.commerce_replacement_shipments;
+ seller uuid; qty numeric; units numeric; action text:=p->>'action';
+BEGIN
+ IF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ ELSE
+   IF action<>'dispatch' THEN RAISE insufficient_privilege; END IF;
+   seller:=public.market_vendor(p_actor,p_org,'commerce.fulfill');
+ END IF;
+ SELECT r.* INTO rec FROM public.return_requests r JOIN public.vendor_orders v ON v.id=r.vendor_order_id
+  WHERE r.id=p_id AND r.request_type='replacement' AND (seller IS NULL OR v.vendor_id=seller);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=rec.order_id FOR UPDATE;
+ SELECT * INTO rec FROM public.return_requests WHERE id=p_id FOR UPDATE;
+ SELECT * INTO evidence FROM public.commerce_replacement_shipments WHERE return_id=p_id FOR UPDATE;
+ IF action='dispatch' THEN
+   IF evidence.return_id IS NOT NULL THEN
+     IF evidence.carrier IS DISTINCT FROM lower(p->>'carrier') OR evidence.tracking_number IS DISTINCT FROM p->>'tracking' THEN
+       RAISE EXCEPTION 'Different replacement dispatch evidence is already recorded.' USING ERRCODE='TP409'; END IF;
+     RETURN jsonb_build_object('id',p_id,'status',rec.status);
+   END IF;
+   IF rec.status<>'inspected' THEN RAISE EXCEPTION 'Replacement dispatch requires a completed inspection.' USING ERRCODE='TP409'; END IF;
+   SELECT i.* INTO item FROM public.return_items r JOIN public.order_items i ON i.id=r.order_item_id WHERE r.return_request_id=p_id;
+   SELECT quantity INTO qty FROM public.return_items WHERE return_request_id=p_id AND order_item_id=item.id;
+   units:=round(qty*item.stock_quantity/item.quantity,6);
+   IF units IS NULL OR units<=0 OR units*item.quantity<>qty*item.stock_quantity THEN
+     RAISE EXCEPTION 'Replacement stock units are not representable for this quantity.' USING ERRCODE='TP409';
+   END IF;
+   UPDATE public.inventories SET available_qty=available_qty-units,version=version+1 WHERE id=item.inventory_id AND sellable_qty>=units;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Replacement stock is unavailable at the original inventory location.' USING ERRCODE='TP411'; END IF;
+   PERFORM public.commerce_record_movement(item.inventory_id,'commit_sale',-units,parent.id,p_actor);
+   INSERT INTO public.commerce_replacement_shipments(return_id,inventory_id,stock_quantity,carrier,tracking_number,dispatched_by)
+   VALUES(p_id,item.inventory_id,units,lower(p->>'carrier'),p->>'tracking',p_actor);
+   UPDATE public.return_requests SET status='replacement_shipped' WHERE id=p_id RETURNING * INTO rec;
+ ELSIF action='delivered' THEN
+   IF evidence.return_id IS NULL OR rec.status NOT IN ('replacement_shipped','resolved') THEN
+     RAISE EXCEPTION 'Replacement delivery requires shipment evidence.' USING ERRCODE='TP409';
+   END IF;
+   IF evidence.delivered_at IS NOT NULL THEN RETURN jsonb_build_object('id',p_id,'status',rec.status); END IF;
+   UPDATE public.commerce_replacement_shipments SET delivered_at=now(),delivery_reference=p->>'reference' WHERE return_id=p_id;
+   UPDATE public.return_requests SET status='resolved' WHERE id=p_id RETURNING * INTO rec;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'commerce.return.'||action,'return_request',p_id,p_request,jsonb_build_object('reason',p->>'reason'));
+ PERFORM public.commerce_notify_order(parent.id,'commerce.replacement.'||action,'Replacement updated','Open your order to check the replacement status.');
+ RETURN jsonb_build_object('id',p_id,'status',rec.status);
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_apply_webhook(p_id uuid) RETURNS text
+ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE e public.payment_webhook_events; result text; refund_id uuid; claim public.payments;
+BEGIN
+ SELECT * INTO e FROM public.payment_webhook_events WHERE id=p_id AND signature_verified AND provider='razorpay' FOR UPDATE;
+ IF NOT FOUND OR e.processing_status IN ('processed','ignored') THEN RETURN 'already_processed'; END IF;
+ IF e.event_type IN ('payment.captured','order.paid') AND e.payload->>'status'='captured' THEN
+   result:=public.commerce_apply_capture(e.payload->>'orderId',e.payload->>'paymentId',(e.payload->>'amountMinor')::bigint,e.payload->>'currency');
+ ELSIF e.event_type IN ('refund.processed','refund.failed') AND e.payload->>'status' IN ('processed','failed') THEN
+   SELECT id INTO refund_id FROM public.refunds WHERE provider_refund_id=e.payload->>'refundId' AND commerce_key IS NOT NULL;
+   SELECT * INTO claim FROM public.payments WHERE provider='razorpay' AND provider_payment_id=e.payload->>'paymentId';
+   IF refund_id IS NULL THEN
+     PERFORM public.commerce_exception('unlinked-refund:'||(e.payload->>'refundId'),claim.id,0,(e.payload->>'amountMinor')::bigint,
+      'Provider refund is waiting for a known refund operation.');
+     RETURN 'unlinked';
+   END IF;
+   IF e.payload->>'currency' IS NULL AND claim.id IS NULL THEN RETURN 'unlinked'; END IF;
+   result:=public.commerce_record_refund(refund_id,e.payload->>'refundId',e.payload->>'paymentId',
+     (e.payload->>'amountMinor')::bigint,COALESCE(e.payload->>'currency',claim.currency),e.payload->>'status');
+ END IF;
+ IF result='unlinked' THEN RETURN result; END IF;
+ UPDATE public.payment_webhook_events SET processing_status=CASE WHEN result IS NULL THEN 'ignored' ELSE 'processed' END,
+  processed_at=now(),error_message=NULL WHERE id=p_id;
+ RETURN COALESCE(result,'ignored');
+END $$;
+
+REVOKE ALL ON FUNCTION public.commerce_replace_order_item(uuid,uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT SELECT ON public.commerce_replacement_shipments TO tailorpath_api;
+   GRANT EXECUTE ON FUNCTION public.commerce_replace_order_item(uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0024_commerce_returns_and_provider_events.sql
+
+-- >>> BEGIN MIGRATION: 0025_service_catalog_and_scheduling.sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+ALTER TABLE public.services ADD COLUMN service_policy jsonb NOT NULL DEFAULT '{"payment":"inspection","assignment":"acceptance","bufferMinutes":30,"cancellationHours":24,"rescheduleLimit":1,"includes":[],"excludes":[],"checklist":[]}',
+ ADD COLUMN supported_brands text[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.services DROP CONSTRAINT services_machine_class_check;
+ALTER TABLE public.services ADD CHECK(machine_class IN ('domestic','industrial','embroidery','overlock','motor_electrical','computerized','all'));
+ALTER TABLE public.service_price_rules DROP CONSTRAINT service_price_rules_machine_class_check;
+ALTER TABLE public.service_price_rules ADD CHECK(machine_class IS NULL OR machine_class IN ('domestic','industrial','embroidery','overlock','motor_electrical','computerized','all'));
+ALTER TABLE public.technicians ADD COLUMN organization_id uuid REFERENCES public.organizations(id) ON DELETE RESTRICT,
+ ADD COLUMN languages text[] NOT NULL DEFAULT '{}',ADD COLUMN daily_capacity smallint NOT NULL DEFAULT 6 CHECK(daily_capacity BETWEEN 1 AND 24);
+ALTER TABLE public.technician_skills ADD COLUMN approved boolean NOT NULL DEFAULT false;
+ALTER TABLE public.technician_availability ADD COLUMN weekday smallint CHECK(weekday BETWEEN 1 AND 7);
+ALTER TABLE public.technician_availability ALTER COLUMN slot_date DROP NOT NULL;
+ALTER TABLE public.technician_availability ADD CHECK ((slot_date IS NULL)<>(weekday IS NULL));
+CREATE UNIQUE INDEX service_weekly_window ON public.technician_availability(technician_id,weekday,start_time) WHERE weekday IS NOT NULL;
+CREATE INDEX service_availability_technician ON public.technician_availability(technician_id,slot_date,weekday);
+CREATE INDEX service_verified_skill_lookup ON public.technician_skills(service_category_id,lower(brand_name),technician_id) WHERE approved AND proficiency<>'trainee';
+
+CREATE TABLE public.service_machines (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),customer_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ product_id uuid REFERENCES public.products(id) ON DELETE SET NULL,nickname text NOT NULL,brand text NOT NULL,model text,
+ machine_class text NOT NULL CHECK(machine_class IN ('domestic','industrial','embroidery','overlock','motor_electrical','computerized')),
+ purchased_on date,serial_number text,warranty_note text,created_at timestamptz NOT NULL DEFAULT now(),
+ updated_at timestamptz NOT NULL DEFAULT now(),archived_at timestamptz
+);
+CREATE INDEX service_my_machines ON public.service_machines(customer_id,id) WHERE archived_at IS NULL;
+CREATE TRIGGER trg_service_machine_updated BEFORE UPDATE ON public.service_machines FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+CREATE TABLE public.service_pin_rules (
+ service_id uuid NOT NULL REFERENCES public.services(id),pin_code char(6) NOT NULL CHECK(pin_code ~ '^[1-9][0-9]{5}$'),
+ enabled boolean NOT NULL,is_active boolean NOT NULL DEFAULT true,PRIMARY KEY(service_id,pin_code)
+);
+CREATE TABLE public.service_calendar_blocks (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),technician_id uuid NOT NULL REFERENCES public.technicians(id) ON DELETE CASCADE,
+ period tstzrange NOT NULL CHECK(NOT isempty(period) AND NOT lower_inf(period) AND NOT upper_inf(period)),
+ reason text NOT NULL,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX service_calendar_blocks_technician ON public.service_calendar_blocks USING gist(technician_id,period);
+ALTER TABLE public.service_bookings DROP CONSTRAINT service_bookings_status_check;
+ALTER TABLE public.service_bookings ADD CHECK(status IN ('requested','assigned','accepted','scheduled','en_route','arrived','inspection','quote_pending',
+ 'quote_approved','in_progress','completed','rejected','reassigned','cancelled','disputed','refunded','awaiting_payment','awaiting_parts',
+ 'completion_pending','no_show','exception'));
+ALTER TABLE public.service_bookings ADD COLUMN machine_id uuid REFERENCES public.service_machines(id) ON DELETE RESTRICT,
+ ADD COLUMN machine_class text,ADD COLUMN pricing_snapshot jsonb,ADD COLUMN policy_snapshot jsonb,
+ ADD COLUMN reschedule_count smallint NOT NULL DEFAULT 0 CHECK(reschedule_count>=0),
+ ADD COLUMN warranty_claim_id uuid,ADD COLUMN operational_reason text;
+CREATE INDEX service_booking_operations ON public.service_bookings(status,scheduled_start_at,id) WHERE pricing_snapshot IS NOT NULL;
+
+CREATE TABLE public.service_appointments (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),booking_id uuid NOT NULL REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ technician_id uuid NOT NULL REFERENCES public.technicians(id) ON DELETE RESTRICT,
+ customer_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+ starts_at timestamptz NOT NULL,ends_at timestamptz NOT NULL,blocked_period tstzrange NOT NULL,
+ status text NOT NULL CHECK(status IN ('hold','offered','scheduled','in_progress','completed','expired','cancelled','replaced','no_show')),
+ expires_at timestamptz,note text,created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK(ends_at>starts_at AND blocked_period @> tstzrange(starts_at,ends_at,'[)')),
+ CHECK((status IN ('hold','offered'))=(expires_at IS NOT NULL)),
+ EXCLUDE USING gist(technician_id WITH =,blocked_period WITH &&) WHERE(status IN ('hold','offered','scheduled','in_progress')),
+ EXCLUDE USING gist(customer_id WITH =,tstzrange(starts_at,ends_at,'[)') WITH &&) WHERE(status IN ('hold','offered','scheduled','in_progress'))
+);
+CREATE UNIQUE INDEX service_one_open_appointment ON public.service_appointments(booking_id) WHERE status IN ('hold','offered','scheduled','in_progress');
+CREATE INDEX service_appointment_expiry ON public.service_appointments(expires_at,id) WHERE status IN ('hold','offered');
+CREATE INDEX service_appointment_tech_calendar ON public.service_appointments(technician_id,starts_at,id);
+
+ALTER TABLE public.booking_assignments ADD COLUMN appointment_id uuid REFERENCES public.service_appointments(id) ON DELETE RESTRICT,
+ ADD COLUMN accepted_at timestamptz;
+CREATE UNIQUE INDEX service_assignment_one_offer ON public.booking_assignments(appointment_id) WHERE appointment_id IS NOT NULL;
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('service.operations','service','Manage the service catalog, dispatch and escalations'),
+ ('service.finance','service','Review technician earnings and refunds')
+ON CONFLICT(code) DO NOTHING;
+INSERT INTO public.role_permissions(role_id,permission_id) SELECT r.id,p.id FROM public.roles r JOIN public.permissions p ON
+ (p.code='service.operations' AND r.code IN ('admin','marketplace_ops','super_admin'))
+ OR (p.code='service.finance' AND r.code IN ('finance_operator','super_admin'))
+ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION public.service_owned_address(p_actor uuid,p_id uuid)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('recipient',recipient_name,'phone',phone_e164,'line1',line1,'line2',line2,'locality',locality,
+  'city',city,'state',state,'pin',pin_code)
+ FROM public.addresses WHERE id=p_id AND user_id=p_actor AND deleted_at IS NULL
+$$;
+
+CREATE FUNCTION public.service_price(p_service uuid,p_address jsonb,p_class text)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('ruleId',r.id,'currency','INR','visitMinor',r.inspection_fee_minor::text,'baseMinor',r.base_service_charge_minor::text,
+  'taxBps',r.gst_rate_bps,'purpose',s.service_policy->>'payment','dueMinor',(CASE s.service_policy->>'payment'
+    WHEN 'fixed' THEN r.base_service_charge_minor WHEN 'inspection' THEN r.inspection_fee_minor ELSE 0 END)::text)
+ FROM public.services s JOIN public.service_categories c ON c.id=s.category_id AND c.is_active
+ JOIN public.service_price_rules r ON r.is_active AND r.currency='INR' AND r.effective_from<=now()
+  AND (r.effective_until IS NULL OR r.effective_until>now()) AND (r.service_id IS NULL OR r.service_id=s.id)
+  AND (r.category_id IS NULL OR r.category_id=s.category_id)
+  AND (r.city IS NULL OR lower(r.city)=lower(p_address->>'city'))
+  AND (r.pin_prefix IS NULL OR (p_address->>'pin') LIKE r.pin_prefix||'%')
+  AND (r.machine_class IS NULL OR r.machine_class IN ('all',p_class))
+ WHERE s.id=p_service AND s.is_active AND s.machine_class IN ('all',p_class)
+ ORDER BY r.priority,(r.service_id IS NOT NULL) DESC,length(r.pin_prefix) DESC NULLS LAST,(r.city IS NOT NULL) DESC,
+  (r.category_id IS NOT NULL) DESC,(r.machine_class=p_class) DESC NULLS LAST,r.effective_from DESC,r.id
+ LIMIT 1
+$$;
+
+CREATE FUNCTION public.service_candidates(p_service uuid,p_pin text,p_brand text,p_class text,p_start timestamptz,p_end timestamptz,
+ p_period tstzrange,p_exclude uuid DEFAULT NULL)
+RETURNS TABLE(tech_id uuid,workload bigint,experience smallint,rating numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT t.id,w.active,t.experience_years,t.rating_avg FROM public.services s
+ JOIN public.service_categories c ON c.id=s.category_id AND c.is_active
+ JOIN public.technician_service_areas a ON a.pin_code=p_pin AND a.is_active
+ JOIN public.technicians t ON t.id=a.technician_id AND t.verification_status='approved' AND t.is_active
+ JOIN public.profiles p ON p.id=t.user_id AND p.account_status='active'
+ LEFT JOIN public.service_pin_rules pin ON pin.service_id=s.id AND pin.pin_code=p_pin AND pin.is_active
+ LEFT JOIN public.organizations o ON o.id=t.organization_id
+ CROSS JOIN LATERAL (
+  SELECT count(*) AS active FROM public.service_appointments ap WHERE ap.technician_id=t.id AND ap.id IS DISTINCT FROM p_exclude
+   AND ap.status IN ('hold','offered','scheduled','in_progress','completed') AND (ap.expires_at IS NULL OR ap.expires_at>now())
+   AND ap.starts_at>=(date_trunc('day',p_start AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')
+   AND ap.starts_at<((date_trunc('day',p_start AT TIME ZONE 'Asia/Kolkata')+interval '1 day') AT TIME ZONE 'Asia/Kolkata')
+ ) w
+ WHERE s.id=p_service AND s.is_active AND s.machine_class IN ('all',p_class)
+  AND COALESCE(pin.enabled,true) AND (cardinality(s.supported_brands)=0 OR EXISTS(SELECT 1 FROM unnest(s.supported_brands) b WHERE lower(b)=lower(p_brand)))
+  AND public.identity_has_permission(t.user_id,'bookings.accept')
+  AND (t.organization_id IS NULL OR (o.verification_status='approved' AND o.is_active AND EXISTS(SELECT 1 FROM public.organization_members m WHERE m.organization_id=t.organization_id AND m.user_id=t.user_id AND m.status='active'))) AND w.active<t.daily_capacity
+  AND EXISTS(SELECT 1 FROM public.technician_skills x WHERE x.technician_id=t.id AND x.service_category_id=s.category_id AND x.approved
+    AND x.proficiency<>'trainee' AND lower(x.brand_name) IN ('all',lower(p_brand)))
+  AND EXISTS(SELECT 1 FROM public.technician_availability x WHERE x.technician_id=t.id AND x.is_available
+   AND (x.slot_date=(p_start AT TIME ZONE 'Asia/Kolkata')::date OR x.weekday=extract(isodow FROM p_start AT TIME ZONE 'Asia/Kolkata'))
+   AND x.start_time<=(lower(p_period) AT TIME ZONE 'Asia/Kolkata')::time
+   AND x.end_time>=(upper(p_period) AT TIME ZONE 'Asia/Kolkata')::time)
+  AND NOT EXISTS(SELECT 1 FROM public.technician_availability x WHERE x.technician_id=t.id AND NOT x.is_available
+    AND x.slot_date=(p_start AT TIME ZONE 'Asia/Kolkata')::date AND x.start_time<(upper(p_period) AT TIME ZONE 'Asia/Kolkata')::time
+    AND x.end_time>(lower(p_period) AT TIME ZONE 'Asia/Kolkata')::time)
+  AND NOT EXISTS(SELECT 1 FROM public.service_calendar_blocks x WHERE x.technician_id=t.id AND x.period&&p_period)
+  AND NOT EXISTS(SELECT 1 FROM public.service_appointments x WHERE x.technician_id=t.id AND x.id IS DISTINCT FROM p_exclude
+    AND x.status IN ('hold','offered','scheduled','in_progress') AND (x.expires_at IS NULL OR x.expires_at>now()) AND x.blocked_period&&p_period)
+  AND (lower(p_period) AT TIME ZONE 'Asia/Kolkata')::date=(upper(p_period) AT TIME ZONE 'Asia/Kolkata')::date
+  AND p_end>p_start
+ ORDER BY w.active,t.rating_avg DESC,t.rating_count DESC,t.experience_years DESC,t.id
+$$;
+
+CREATE FUNCTION public.service_booking_options(p_customer uuid,p_service uuid,p_address uuid,p_brand text,p_class text,p_day date)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE addr jsonb; pricing jsonb; s public.services; slots jsonb; day_start timestamptz; duration interval; buffer interval;
+BEGIN
+ addr:=public.service_owned_address(p_customer,p_address);
+ IF addr IS NULL THEN RETURN NULL; END IF;
+ SELECT * INTO s FROM public.services WHERE id=p_service AND is_active;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ pricing:=public.service_price(p_service,addr,p_class);
+ IF pricing IS NULL OR (cardinality(s.supported_brands)>0 AND NOT EXISTS(SELECT 1 FROM unnest(s.supported_brands) b WHERE lower(b)=lower(p_brand))) THEN
+   RETURN jsonb_build_object('state','service_unsupported','slots','[]'::jsonb);
+ END IF;
+ IF EXISTS(SELECT 1 FROM public.service_pin_rules r WHERE r.service_id=p_service AND r.pin_code=addr->>'pin' AND r.is_active AND NOT r.enabled)
+ OR NOT EXISTS(SELECT 1 FROM public.technician_service_areas a WHERE a.is_active AND a.pin_code=addr->>'pin') THEN
+   RETURN jsonb_build_object('state','area_unsupported','slots','[]'::jsonb);
+ END IF;
+ IF p_day < (now() AT TIME ZONE 'Asia/Kolkata')::date OR p_day > (now() AT TIME ZONE 'Asia/Kolkata')::date+30 THEN
+   RAISE EXCEPTION 'Choose a date within the next 30 days.' USING ERRCODE='TP409';
+ END IF;
+ day_start:=p_day::timestamp AT TIME ZONE 'Asia/Kolkata';
+ duration:=make_interval(mins=>s.estimated_duration_mins); buffer:=make_interval(mins=>COALESCE((s.service_policy->>'bufferMinutes')::int,30));
+ SELECT COALESCE(jsonb_agg(jsonb_build_object('start',first,'end',first+duration) ORDER BY first),'[]') INTO slots
+ FROM generate_series(day_start+interval '7 hours',day_start+interval '21 hours',interval '30 minutes') first
+ WHERE first>now()+interval '30 minutes' AND first+duration+buffer<day_start+interval '24 hours'
+  AND NOT EXISTS(SELECT 1 FROM public.service_appointments ap WHERE ap.customer_id=p_customer
+    AND ap.status IN ('hold','offered','scheduled','in_progress') AND (ap.expires_at IS NULL OR ap.expires_at>now())
+    AND tstzrange(ap.starts_at,ap.ends_at,'[)')&&tstzrange(first,first+duration,'[)'))
+  AND EXISTS(SELECT 1 FROM public.service_candidates(p_service,addr->>'pin',p_brand,p_class,first,first+duration,
+    tstzrange(first,first+duration+buffer,'[)')));
+ RETURN jsonb_build_object('state',CASE WHEN slots='[]' THEN 'no_slots' ELSE 'available' END,'slots',slots,'price',pricing,
+  'priceToken',encode(sha256(convert_to((pricing||jsonb_build_object('policy',s.service_policy,'time',s.estimated_duration_mins))::text,'UTF8')),'hex'),
+  'cancellationHours',COALESCE((s.service_policy->>'cancellationHours')::int,24));
+END $$;
+
+ALTER TABLE public.service_machines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_appointments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_calendar_blocks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_pin_rules ENABLE ROW LEVEL SECURITY;
+-- Participant reads go through role-specific projections. The legacy policy admitted all historical assignments.
+REVOKE ALL ON public.service_bookings,public.booking_assignments,public.service_appointments,public.service_calendar_blocks,
+ public.service_pin_rules,public.service_machines,public.technician_skills,public.technician_availability FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.service_owned_address(uuid,uuid),public.service_price(uuid,jsonb,text),
+ public.service_candidates(uuid,text,text,text,timestamptz,timestamptz,tstzrange,uuid),
+ public.service_booking_options(uuid,uuid,uuid,text,text,date) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.services,public.service_categories,public.products TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.service_booking_options(uuid,uuid,uuid,text,text,date) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0025_service_catalog_and_scheduling.sql
+
+-- >>> BEGIN MIGRATION: 0026_service_booking_lifecycle.sql
+CREATE TABLE public.service_payment_purposes (
+ payment_id uuid PRIMARY KEY REFERENCES public.payments(id) ON DELETE RESTRICT,
+ booking_id uuid NOT NULL REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ appointment_id uuid REFERENCES public.service_appointments(id) ON DELETE RESTRICT,
+ quote_id uuid REFERENCES public.service_quotes(id) ON DELETE RESTRICT,
+ purpose text NOT NULL CHECK(purpose IN ('visit','fixed','repair')),
+ charge_state text NOT NULL DEFAULT 'pending' CHECK(charge_state IN ('pending','applied','reconciliation','void')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK ((purpose='repair')=(quote_id IS NOT NULL)),CHECK ((purpose<>'repair')=(appointment_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX service_visit_charge_once ON public.service_payment_purposes(booking_id) WHERE purpose IN ('visit','fixed') AND charge_state<>'void';
+CREATE UNIQUE INDEX service_quote_charge_once ON public.service_payment_purposes(quote_id) WHERE purpose='repair' AND charge_state<>'void';
+
+CREATE FUNCTION public.service_notify(p_booking uuid,p_user uuid,p_event text,p_title text,p_body text,p_field boolean DEFAULT false)
+RETURNS void LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ WITH created AS (
+  INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload) VALUES('service_booking',p_booking,p_event,'{}') RETURNING id
+ )
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ SELECT p_user,CASE WHEN p_event LIKE 'service.quote.%' THEN 'quote' ELSE 'booking' END,p_title,p_body,
+   (CASE WHEN p_field THEN '/identity/technician/jobs/' ELSE '/services/bookings/' END)||p_booking::text,
+   jsonb_build_object('bookingId',p_booking,'eventId',created.id) FROM created
+$$;
+
+CREATE FUNCTION public.service_set_state(p_booking uuid,p_next text,p_actor uuid,p_reason text DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE prev text; owner_id uuid;
+BEGIN
+ SELECT status,customer_id INTO prev,owner_id FROM public.service_bookings WHERE id=p_booking FOR UPDATE;
+ IF prev IS NULL OR prev=p_next THEN RETURN; END IF;
+ UPDATE public.service_bookings SET status=p_next,
+   cancelled_at=CASE WHEN p_next='cancelled' THEN now() ELSE cancelled_at END,
+   cancellation_reason=CASE WHEN p_next='cancelled' THEN p_reason ELSE cancellation_reason END,
+   completed_at=CASE WHEN p_next='completed' THEN now() ELSE completed_at END,
+   operational_reason=CASE WHEN p_next IN ('no_show','exception','awaiting_parts') THEN p_reason ELSE operational_reason END
+ WHERE id=p_booking;
+ INSERT INTO public.booking_status_history(booking_id,from_status,to_status,actor_id,notes) VALUES(p_booking,prev,p_next,p_actor,p_reason);
+ PERFORM public.service_notify(p_booking,owner_id,'service.booking.'||p_next,'Service booking updated','Open your service booking for details.');
+END $$;
+
+CREATE FUNCTION public.service_add_payment(p_booking uuid,p_appointment uuid,p_quote uuid,p_purpose text,p_minor bigint) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE payment uuid;
+BEGIN
+ IF p_minor<=0 OR p_minor>9007199254740991 THEN RAISE EXCEPTION 'The payable amount is invalid.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,amount_minor,intent_state)
+ SELECT customer_id,'service_booking',id,'razorpay',p_minor,'queued' FROM public.service_bookings WHERE id=p_booking RETURNING id INTO payment;
+ INSERT INTO public.service_payment_purposes(payment_id,booking_id,appointment_id,quote_id,purpose)
+ VALUES(payment,p_booking,p_appointment,p_quote,p_purpose);
+ INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.payment_intent',jsonb_build_object('paymentId',payment));
+ RETURN payment;
+END $$;
+
+CREATE FUNCTION public.service_reserve_appointment(p_booking uuid,p_start timestamptz,p_status text,p_deadline timestamptz,
+ p_selected uuid DEFAULT NULL,p_exclude uuid DEFAULT NULL)
+RETURNS uuid LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; s public.services; candidate record; ap uuid; finish timestamptz; period tstzrange;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking;
+ SELECT * INTO s FROM public.services WHERE id=b.service_id AND is_active FOR SHARE;
+ IF NOT FOUND OR p_start<=now()+interval '30 minutes' OR p_start>now()+interval '31 days'
+  OR ((extract(minute FROM p_start AT TIME ZONE 'Asia/Kolkata')::int%30)<>0) OR extract(second FROM p_start)<>0
+  OR extract(hour FROM p_start AT TIME ZONE 'Asia/Kolkata') NOT BETWEEN 7 AND 21 THEN
+   RAISE EXCEPTION 'Choose a future appointment from the published times.' USING ERRCODE='TP409';
+ END IF;
+ finish:=p_start+make_interval(mins=>COALESCE((b.policy_snapshot->>'durationMinutes')::int,s.estimated_duration_mins));
+ period:=tstzrange(p_start,finish+make_interval(mins=>COALESCE((b.policy_snapshot->>'bufferMinutes')::int,30)),'[)');
+ FOR candidate IN SELECT * FROM public.service_candidates(b.service_id,b.service_pin_code,b.machine_brand,b.machine_class,
+   p_start,finish,period,p_exclude) WHERE (p_selected IS NULL OR tech_id=p_selected) LIMIT 12 LOOP
+   BEGIN
+    PERFORM 1 FROM public.technicians t WHERE t.id=candidate.tech_id FOR UPDATE SKIP LOCKED;
+    IF NOT FOUND THEN CONTINUE; END IF;
+    IF NOT EXISTS(SELECT 1 FROM public.service_candidates(b.service_id,b.service_pin_code,b.machine_brand,b.machine_class,
+      p_start,finish,period,p_exclude) c WHERE c.tech_id=candidate.tech_id) THEN CONTINUE; END IF;
+    INSERT INTO public.service_appointments(booking_id,technician_id,customer_id,starts_at,ends_at,blocked_period,status,expires_at)
+    VALUES(p_booking,candidate.tech_id,b.customer_id,p_start,finish,period,p_status,p_deadline) RETURNING id INTO ap;
+    RETURN ap;
+   EXCEPTION WHEN exclusion_violation THEN
+    -- Another confirmed or held range won. Try the next qualified technician.
+    NULL;
+   END;
+ END LOOP;
+ RAISE EXCEPTION 'The appointment is no longer available. Refresh times and select again.' USING ERRCODE='TP409';
+END $$;
+
+CREATE FUNCTION public.service_offer_appointment(p_booking uuid,p_appointment uuid,p_actor uuid) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; tech_owner uuid; automatic boolean; until_at timestamptz;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking FOR UPDATE;
+ SELECT * INTO a FROM public.service_appointments WHERE id=p_appointment AND booking_id=p_booking FOR UPDATE;
+ IF NOT FOUND OR a.status NOT IN ('hold','offered') THEN RAISE EXCEPTION 'This appointment is unavailable.' USING ERRCODE='TP409'; END IF;
+ automatic:=COALESCE(b.policy_snapshot->>'assignment','acceptance')='automatic';
+ until_at:=LEAST(a.starts_at,now()+make_interval(mins=>COALESCE((b.policy_snapshot->>'offerMinutes')::int,15)));
+ UPDATE public.service_appointments SET status=CASE WHEN automatic THEN 'scheduled' ELSE 'offered' END,
+  expires_at=CASE WHEN automatic THEN NULL ELSE until_at END WHERE id=a.id;
+ INSERT INTO public.booking_assignments(booking_id,technician_id,scheduled_slot_start,status,appointment_id,accepted_at)
+ VALUES(b.id,a.technician_id,a.starts_at,CASE WHEN automatic THEN 'scheduled' ELSE 'assigned' END,a.id,CASE WHEN automatic THEN now() END);
+ PERFORM public.service_set_state(b.id,CASE WHEN automatic THEN 'scheduled' ELSE 'assigned' END,p_actor);
+ IF NOT automatic THEN INSERT INTO public.background_jobs(job_type,payload,run_after)
+   VALUES('service.expire_appointment',jsonb_build_object('appointmentId',a.id),until_at); END IF;
+ SELECT user_id INTO tech_owner FROM public.technicians WHERE id=a.technician_id;
+ PERFORM public.service_notify(b.id,tech_owner,'service.assignment.offered','New service appointment',
+   CASE WHEN automatic THEN 'Open your jobs for the confirmed visit.' ELSE 'Open your jobs to review the offer and respond.' END,true);
+END $$;
+
+CREATE FUNCTION public.service_create_booking(p_actor uuid,p_key uuid,p jsonb,p_allow_payment boolean,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE response jsonb; s public.services; machine public.service_machines; address jsonb; snapshot jsonb; booking uuid; visit uuid;
+ starts timestamptz; due bigint; deadline timestamptz; scope text:='service.booking.create';
+ brand text:=p->>'brand'; model_name text:=p->>'model'; class text:=p->>'machineClass';
+BEGIN
+ response:=public.commerce_begin_command(p_actor,scope,p_key,p);
+ IF response IS NOT NULL THEN RETURN response; END IF;
+ SELECT * INTO s FROM public.services WHERE id=(p->>'serviceId')::uuid AND is_active FOR SHARE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ address:=public.service_owned_address(p_actor,(p->>'addressId')::uuid);
+ IF address IS NULL THEN RETURN NULL; END IF;
+ IF p->>'machineId' IS NOT NULL THEN
+  SELECT * INTO machine FROM public.service_machines WHERE id=(p->>'machineId')::uuid AND customer_id=p_actor AND archived_at IS NULL;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  brand:=machine.brand;model_name:=machine.model;class:=machine.machine_class;
+ END IF;
+ IF brand IS NULL OR class IS NULL THEN RAISE invalid_parameter_value; END IF;
+ snapshot:=public.service_price(s.id,address,class);
+ IF snapshot IS NULL OR p->>'priceToken' IS DISTINCT FROM encode(sha256(convert_to((snapshot||jsonb_build_object('policy',s.service_policy,'time',s.estimated_duration_mins))::text,'UTF8')),'hex') THEN
+   RAISE EXCEPTION 'The service price or policy changed. Review current appointment charges.' USING ERRCODE='TP409';
+ END IF;
+ due:=(snapshot->>'dueMinor')::bigint;
+ IF due>0 AND NOT p_allow_payment THEN RAISE EXCEPTION 'Online service payment is unavailable.' USING ERRCODE='TP503'; END IF;
+ starts:=(p->>'start')::timestamptz;
+ deadline:=now()+interval '12 minutes';
+ INSERT INTO public.service_bookings(customer_id,service_id,status,machine_id,machine_brand,machine_model,machine_class,issue_summary,
+  address_snapshot,service_pin_code,scheduled_start_at,scheduled_end_at,inspection_fee_minor,total_authorized_minor,pricing_snapshot,policy_snapshot)
+ VALUES(p_actor,s.id,CASE WHEN due>0 THEN 'awaiting_payment' ELSE 'requested' END,machine.id,brand,model_name,class,p->>'issue',
+  address,address->>'pin',starts,starts+make_interval(mins=>s.estimated_duration_mins),
+  CASE WHEN snapshot->>'purpose'='inspection' THEN due ELSE 0 END,due,
+  snapshot,s.service_policy||jsonb_build_object('durationMinutes',s.estimated_duration_mins,'warrantyDays',s.warranty_days))
+ RETURNING id INTO booking;
+ visit:=public.service_reserve_appointment(booking,starts,'hold',deadline,NULL,NULL);
+ INSERT INTO public.booking_status_history(booking_id,to_status,actor_id) VALUES(booking,CASE WHEN due>0 THEN 'awaiting_payment' ELSE 'requested' END,p_actor);
+ IF due>0 THEN
+  PERFORM public.service_add_payment(booking,visit,NULL,CASE WHEN snapshot->>'purpose'='fixed' THEN 'fixed' ELSE 'visit' END,due);
+  INSERT INTO public.background_jobs(job_type,payload,run_after) VALUES('service.expire_appointment',jsonb_build_object('appointmentId',visit),deadline);
+ ELSE PERFORM public.service_offer_appointment(booking,visit,p_actor); END IF;
+ PERFORM public.identity_audit(p_actor,'service.booking.created','service_booking',booking,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',booking));
+END $$;
+
+CREATE FUNCTION public.service_expire_appointment(p_appointment uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE a public.service_appointments; b public.service_bookings;
+BEGIN
+ SELECT * INTO a FROM public.service_appointments WHERE id=p_appointment;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=a.booking_id FOR UPDATE;
+ SELECT * INTO a FROM public.service_appointments WHERE id=p_appointment FOR UPDATE;
+ IF a.status NOT IN ('hold','offered') OR a.expires_at>clock_timestamp() THEN RETURN false; END IF;
+ UPDATE public.service_appointments SET status='expired',expires_at=NULL WHERE id=p_appointment;
+ IF a.status='hold' THEN
+  UPDATE public.service_payment_purposes SET charge_state='void' WHERE appointment_id=a.id AND charge_state='pending';
+ END IF;
+ UPDATE public.booking_assignments SET status='reassigned',rejection_reason='Response deadline expired',responded_at=now()
+  WHERE appointment_id=p_appointment AND status='assigned';
+ PERFORM public.service_set_state(b.id,CASE WHEN a.status='offered' THEN 'exception' ELSE 'cancelled' END,NULL,
+   CASE WHEN a.status='offered' THEN 'Technician response expired' ELSE 'Appointment payment hold expired' END);
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.service_can_work(p_actor uuid,p_tech uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.technicians t JOIN public.profiles p ON p.id=t.user_id
+  LEFT JOIN public.organizations o ON o.id=t.organization_id
+  WHERE t.id=p_tech AND t.user_id=p_actor AND t.is_active AND t.verification_status='approved' AND p.account_status='active'
+   AND public.identity_has_permission(t.user_id,'bookings.accept')
+   AND (t.organization_id IS NULL OR (o.verification_status='approved' AND o.is_active
+    AND EXISTS(SELECT 1 FROM public.organization_members m WHERE m.organization_id=t.organization_id AND m.user_id=t.user_id AND m.status='active'))))
+$$;
+
+CREATE FUNCTION public.service_booking_action(p_actor uuid,p_booking uuid,p_action text,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; actor_tech boolean; operator boolean;
+ next_state text; appointment_state text; assignment_state text; reason text:=p->>'reason'; other uuid; mode text;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO a FROM public.service_appointments WHERE booking_id=p_booking AND status IN ('hold','offered','scheduled','in_progress')
+ ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE;
+ actor_tech:=public.service_can_work(p_actor,a.technician_id);
+ operator:=public.identity_has_permission(p_actor,'service.operations');
+ IF p_actor<>b.customer_id AND NOT actor_tech AND NOT operator THEN RETURN NULL; END IF;
+ IF p_action='accept' AND actor_tech AND a.status='offered' AND a.expires_at>clock_timestamp() THEN
+  next_state:='scheduled';appointment_state:='scheduled';assignment_state:='accepted';
+ ELSIF p_action='decline' AND actor_tech AND a.status='offered' AND a.expires_at>clock_timestamp() THEN
+  next_state:='exception';appointment_state:='cancelled';assignment_state:='rejected';
+ ELSIF p_action='travel' AND actor_tech AND a.status='scheduled' AND b.status='scheduled'
+   AND a.starts_at<now()+interval '2 hours' THEN
+  next_state:='en_route';assignment_state:='en_route';
+ ELSIF p_action='no-show' AND (operator OR actor_tech OR p_actor=b.customer_id) AND a.status='scheduled'
+   AND now()>a.starts_at+interval '15 minutes' AND b.status IN ('scheduled','en_route') THEN
+  next_state:='no_show';appointment_state:='no_show';assignment_state:='cancelled';
+ ELSIF p_action='cancel' AND (operator OR p_actor=b.customer_id OR actor_tech) AND b.status IN
+    ('awaiting_payment','assigned','scheduled','en_route','no_show','exception') THEN
+  IF p_actor=b.customer_id AND NOT operator AND a.id IS NOT NULL AND a.status NOT IN ('hold','offered')
+    AND now()>=a.starts_at-make_interval(hours=>COALESCE((b.policy_snapshot->>'cancellationHours')::int,24)) THEN
+    RAISE EXCEPTION 'The self-service cancellation window has closed. Contact service support.' USING ERRCODE='TP409';
+  END IF;
+  next_state:=CASE WHEN actor_tech AND NOT operator THEN 'exception' ELSE 'cancelled' END;
+  appointment_state:='cancelled';assignment_state:='cancelled';
+ ELSIF p_action IN ('reschedule','follow-up') AND (operator OR p_actor=b.customer_id) THEN
+  IF p_action='follow-up' AND (NOT operator OR b.status NOT IN ('awaiting_parts','exception','no_show','quote_approved')) THEN
+   RAISE EXCEPTION 'This follow-up requires an eligible case and service operations.' USING ERRCODE='TP409';
+  END IF;
+  IF EXISTS(SELECT 1 FROM public.service_payment_purposes WHERE booking_id=b.id AND purpose='repair' AND charge_state='pending') THEN
+   RAISE EXCEPTION 'Resolve the pending repair payment before changing the appointment.' USING ERRCODE='TP409';
+  END IF;
+  IF p_action='reschedule' AND b.status NOT IN ('assigned','scheduled','no_show','exception') THEN
+    RAISE EXCEPTION 'This booking cannot be rescheduled in its current state.' USING ERRCODE='TP409'; END IF;
+  IF NOT operator AND (b.reschedule_count>=COALESCE((b.policy_snapshot->>'rescheduleLimit')::int,1)
+    OR (a.id IS NOT NULL AND now()>=a.starts_at-make_interval(hours=>COALESCE((b.policy_snapshot->>'cancellationHours')::int,24)))) THEN
+    RAISE EXCEPTION 'Contact service support to reschedule this appointment.' USING ERRCODE='TP409';
+  END IF;
+  IF a.id IS NOT NULL THEN
+   UPDATE public.service_appointments SET status='replaced',expires_at=NULL,note=reason WHERE id=a.id;
+   UPDATE public.booking_assignments SET status='reassigned',responded_at=now(),rejection_reason=reason WHERE appointment_id=a.id;
+  END IF;
+  mode:=CASE WHEN operator THEN p->>'technicianId' ELSE NULL END;
+  other:=public.service_reserve_appointment(b.id,(p->>'start')::timestamptz,'hold',now()+interval '15 minutes',mode::uuid,a.id);
+  UPDATE public.service_bookings x SET scheduled_start_at=y.starts_at,scheduled_end_at=y.ends_at,
+   reschedule_count=x.reschedule_count+CASE WHEN p_action='reschedule' THEN 1 ELSE 0 END
+   FROM public.service_appointments y WHERE x.id=b.id AND y.id=other;
+  PERFORM public.service_offer_appointment(b.id,other,p_actor);
+  PERFORM public.identity_audit(p_actor,'service.booking.'||p_action,'service_booking',b.id,p_request,jsonb_build_object('reason',reason));
+  RETURN jsonb_build_object('id',b.id,'appointmentId',other);
+ ELSE RAISE EXCEPTION 'This action is unavailable in the current service state.' USING ERRCODE='TP409';
+ END IF;
+ IF appointment_state IS NOT NULL THEN
+  UPDATE public.service_appointments SET status=appointment_state,expires_at=NULL,note=reason WHERE id=a.id;
+ END IF;
+ IF assignment_state IS NOT NULL THEN
+  UPDATE public.booking_assignments SET status=assignment_state,responded_at=COALESCE(responded_at,now()),
+   accepted_at=CASE WHEN p_action='accept' THEN COALESCE(accepted_at,now()) ELSE accepted_at END,
+   rejection_reason=CASE WHEN assignment_state IN ('cancelled','rejected') THEN reason ELSE NULL END WHERE appointment_id=a.id;
+ END IF;
+ PERFORM public.service_set_state(b.id,next_state,p_actor,reason);
+ IF next_state='cancelled' THEN
+   UPDATE public.service_payment_purposes SET charge_state='void' WHERE booking_id=b.id AND charge_state='pending';
+   PERFORM public.service_refund_cancelled_booking(b.id,p_actor,reason);
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.booking.'||p_action,'service_booking',b.id,p_request,jsonb_build_object('reason',reason));
+ RETURN jsonb_build_object('id',b.id,'status',next_state);
+END $$;
+
+ALTER TABLE public.service_payment_purposes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_payment_purposes FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.service_notify(uuid,uuid,text,text,text,boolean),public.service_set_state(uuid,text,uuid,text),
+ public.service_add_payment(uuid,uuid,uuid,text,bigint),public.service_reserve_appointment(uuid,timestamptz,text,timestamptz,uuid,uuid),
+ public.service_offer_appointment(uuid,uuid,uuid),public.service_create_booking(uuid,uuid,jsonb,boolean,text),
+ public.service_expire_appointment(uuid),public.service_can_work(uuid,uuid),public.service_booking_action(uuid,uuid,text,jsonb,text)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.service_create_booking(uuid,uuid,jsonb,boolean,text),public.service_booking_action(uuid,uuid,text,jsonb,text) TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.service_expire_appointment(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0026_service_booking_lifecycle.sql
+
+-- >>> BEGIN MIGRATION: 0027_service_inspection_quotes_work.sql
+CREATE TABLE public.service_arrival_challenges (
+ appointment_id uuid PRIMARY KEY REFERENCES public.service_appointments(id) ON DELETE CASCADE, salt uuid NOT NULL,
+ digest text NOT NULL,expires_at timestamptz NOT NULL,attempts int NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
+ verified_at timestamptz,created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.service_quotes DROP CONSTRAINT service_quotes_status_check;
+ALTER TABLE public.service_quotes ADD CHECK(status IN ('pending_approval','approved','rejected','expired','clarification','superseded','withdrawn'));
+ALTER TABLE public.service_quotes ADD COLUMN version int,ADD COLUMN expires_at timestamptz,ADD COLUMN snapshot jsonb,
+ ADD COLUMN approved_by uuid REFERENCES public.profiles(id),ADD COLUMN response_message text;
+CREATE UNIQUE INDEX service_quote_revision ON public.service_quotes(booking_id,version) WHERE version IS NOT NULL;
+CREATE UNIQUE INDEX service_quote_current_offer ON public.service_quotes(booking_id) WHERE status IN ('pending_approval','clarification') AND version IS NOT NULL;
+ALTER TABLE public.inspection_reports ADD COLUMN appointment_id uuid REFERENCES public.service_appointments(id) ON DELETE RESTRICT;
+ALTER TABLE public.inspection_reports DROP CONSTRAINT inspection_reports_booking_id_key;
+CREATE UNIQUE INDEX service_one_inspection_per_visit ON public.inspection_reports(appointment_id) WHERE appointment_id IS NOT NULL;
+
+CREATE TABLE public.service_compatible_stock (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),service_part_id uuid NOT NULL REFERENCES public.service_parts(id) ON DELETE RESTRICT,
+ inventory_id uuid NOT NULL REFERENCES public.inventories(id) ON DELETE RESTRICT,offer_id uuid NOT NULL REFERENCES public.vendor_offers(id) ON DELETE RESTRICT,
+ product_id uuid REFERENCES public.products(id) ON DELETE RESTRICT,brand text NOT NULL,machine_class text NOT NULL,active boolean NOT NULL DEFAULT true
+);
+CREATE INDEX service_parts_lookup ON public.service_compatible_stock(machine_class,lower(brand),id) WHERE active;
+CREATE TABLE public.service_part_allocations (
+ quote_id uuid NOT NULL REFERENCES public.service_quotes(id) ON DELETE RESTRICT,inventory_id uuid NOT NULL REFERENCES public.inventories(id) ON DELETE RESTRICT,
+ quantity int NOT NULL CHECK(quantity>0),state text NOT NULL DEFAULT 'reserved' CHECK(state IN ('reserved','installed','released')),
+ PRIMARY KEY(quote_id,inventory_id)
+);
+CREATE TABLE public.service_work_orders (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),booking_id uuid NOT NULL UNIQUE REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ quote_id uuid REFERENCES public.service_quotes(id) ON DELETE RESTRICT,technician_id uuid NOT NULL REFERENCES public.technicians(id),
+ status text NOT NULL DEFAULT 'authorized' CHECK(status IN ('authorized','working','awaiting_parts','reported','completed','disputed')),
+ completion jsonb,completed_at timestamptz,created_at timestamptz NOT NULL DEFAULT now(),reported_at timestamptz
+);
+
+CREATE FUNCTION public.service_quote_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF OLD.snapshot IS NOT NULL AND (TG_OP='DELETE' OR
+   (to_jsonb(NEW)-'status'-'approved_at'-'approved_by'-'rejected_at'-'response_message')
+    IS DISTINCT FROM (to_jsonb(OLD)-'status'-'approved_at'-'approved_by'-'rejected_at'-'response_message')) THEN
+  RAISE EXCEPTION 'A submitted quote snapshot is immutable.' USING ERRCODE='23514';
+ END IF;
+ IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_quote_freeze BEFORE UPDATE OR DELETE ON public.service_quotes FOR EACH ROW EXECUTE FUNCTION public.service_quote_immutable();
+
+CREATE FUNCTION public.service_arrival_code(p_customer uuid,p_booking uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; appointment public.service_appointments; code text; salt uuid:=gen_random_uuid(); expires timestamptz;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND customer_id=p_customer FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO appointment FROM public.service_appointments WHERE booking_id=b.id AND status='scheduled' FOR UPDATE;
+ IF NOT FOUND OR b.status NOT IN ('scheduled','en_route') OR now()<appointment.starts_at-interval '30 minutes'
+   OR now()>appointment.ends_at+interval '2 hours' THEN
+   RAISE EXCEPTION 'Arrival verification opens near the scheduled visit.' USING ERRCODE='TP409';
+ END IF;
+ IF EXISTS(SELECT 1 FROM public.service_arrival_challenges c WHERE c.appointment_id=appointment.id
+   AND (c.verified_at IS NOT NULL OR c.created_at>now()-interval '1 minute')) THEN
+   RAISE EXCEPTION 'Wait one minute before issuing another arrival code.' USING ERRCODE='TP409';
+ END IF;
+ code:=lpad((abs(hashtext(gen_random_uuid()::text)::bigint)%1000000)::text,6,'0');expires:=now()+interval '10 minutes';
+ INSERT INTO public.service_arrival_challenges(appointment_id,salt,digest,expires_at) VALUES(appointment.id,salt,
+  encode(sha256(convert_to(salt::text||code,'UTF8')),'hex'),expires)
+ ON CONFLICT(appointment_id) DO UPDATE SET salt=EXCLUDED.salt,digest=EXCLUDED.digest,expires_at=EXCLUDED.expires_at,attempts=0,created_at=now();
+ RETURN jsonb_build_object('code',code,'expiresAt',expires);
+END $$;
+
+CREATE FUNCTION public.service_verify_arrival(p_actor uuid,p_booking uuid,p_code text,p_override text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; challenge public.service_arrival_challenges;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO a FROM public.service_appointments WHERE booking_id=b.id AND status='scheduled' FOR UPDATE;
+ IF NOT FOUND OR b.status NOT IN ('scheduled','en_route') THEN RAISE EXCEPTION 'Arrival is not available.' USING ERRCODE='TP409'; END IF;
+ IF p_override IS NOT NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+ ELSE
+   IF NOT public.service_can_work(p_actor,a.technician_id) THEN RETURN NULL; END IF;
+   SELECT * INTO challenge FROM public.service_arrival_challenges WHERE appointment_id=a.id FOR UPDATE;
+   IF NOT FOUND OR challenge.expires_at<=clock_timestamp() OR challenge.attempts>=5 OR challenge.verified_at IS NOT NULL THEN
+      RETURN jsonb_build_object('valid',false); END IF;
+   IF challenge.digest IS DISTINCT FROM encode(sha256(convert_to(challenge.salt::text||p_code,'UTF8')),'hex') THEN
+      UPDATE public.service_arrival_challenges SET attempts=attempts+1 WHERE appointment_id=a.id;
+      RETURN jsonb_build_object('valid',false);
+   END IF;
+ END IF;
+ UPDATE public.service_arrival_challenges SET verified_at=now() WHERE appointment_id=a.id;
+ UPDATE public.service_appointments SET status='in_progress' WHERE id=a.id;
+ UPDATE public.booking_assignments SET status='arrived' WHERE appointment_id=a.id;
+ PERFORM public.service_set_state(b.id,'inspection',p_actor,p_override);
+ PERFORM public.identity_audit(p_actor,'service.arrival.verified','service_booking',b.id,p_request,
+  jsonb_build_object('override',p_override IS NOT NULL,'reason',p_override));
+ RETURN jsonb_build_object('id',b.id,'valid',true);
+END $$;
+
+CREATE FUNCTION public.service_record_inspection(p_actor uuid,p_booking uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; report uuid;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO a FROM public.service_appointments WHERE booking_id=b.id AND status='in_progress';
+ IF NOT public.service_can_work(p_actor,a.technician_id) THEN RETURN NULL; END IF;
+ IF b.status<>'inspection' THEN RAISE EXCEPTION 'Inspect the machine during a verified active visit.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.inspection_reports(booking_id,technician_id,diagnosis_summary,findings,appointment_id)
+ VALUES(b.id,a.technician_id,p->>'diagnosis',(p-'diagnosis')||jsonb_build_object('reportedIssue',b.issue_summary,
+   'template',COALESCE(b.policy_snapshot->'checklist','[]')),a.id) ON CONFLICT DO NOTHING RETURNING id INTO report;
+ IF report IS NULL THEN RAISE EXCEPTION 'This visit already has an inspection record.' USING ERRCODE='TP409'; END IF;
+ PERFORM public.identity_audit(p_actor,'service.inspection.recorded','service_booking',b.id,p_request);
+ RETURN jsonb_build_object('id',report);
+END $$;
+
+CREATE FUNCTION public.service_part_stock(p_booking uuid,p_part uuid,p_tech uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('id',m.id,'inventoryId',i.id,'partId',s.id,'name',s.name,'unitMinor',o.unit_price_minor::text,
+  'available',i.sellable_qty::text)
+ FROM public.service_bookings b JOIN public.service_compatible_stock m ON m.id=p_part AND m.active
+ JOIN public.service_parts s ON s.id=m.service_part_id AND s.is_active
+ JOIN public.inventories i ON i.id=m.inventory_id JOIN public.vendor_offers o ON o.id=m.offer_id AND o.sku_id=i.sku_id AND o.vendor_id=i.vendor_id
+ JOIN public.vendors v ON v.id=i.vendor_id AND v.is_active AND v.verification_status='approved'
+ JOIN public.technicians t ON t.id=p_tech AND t.organization_id=v.organization_id
+ JOIN public.inventory_locations loc ON loc.id=i.location_id AND loc.is_active
+ JOIN public.product_variants variant ON variant.id=o.variant_id AND variant.inventory_unit='piece'
+ JOIN public.products product ON product.id=variant.product_id AND product.moderation_status='published'
+ LEFT JOIN public.service_machines machine ON machine.id=b.machine_id
+ WHERE b.id=p_booking AND lower(m.brand) IN ('all',lower(b.machine_brand)) AND m.machine_class=b.machine_class
+   AND (m.product_id IS NULL OR m.product_id=machine.product_id)
+   AND o.status='active' AND o.moderation_status='eligible' AND o.sell_unit='piece' AND o.inventory_per_unit*o.pack_size=1
+$$;
+
+CREATE FUNCTION public.service_submit_quote(p_actor uuid,p_booking uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; report uuid; quote uuid; rev int; sub bigint:=0; parts bigint:=0; labor bigint:=0;
+ credit bigint; tax bigint; discount bigint; total bigint; line jsonb; part jsonb; lines jsonb:='[]'; qty int; unit bigint; amount bigint;
+ validity timestamptz; snapshot jsonb; result jsonb; k text; rate int; scope text:='service.quote.submit';
+BEGIN
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('bookingId',p_booking));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO a FROM public.service_appointments WHERE booking_id=b.id AND status='in_progress';
+ IF NOT public.service_can_work(p_actor,a.technician_id) THEN RETURN NULL; END IF;
+ IF b.warranty_claim_id IS NOT NULL OR b.status NOT IN ('inspection','quote_pending') OR EXISTS(SELECT 1 FROM public.service_quotes WHERE booking_id=b.id AND status='approved') THEN
+  RAISE EXCEPTION 'This booking does not accept another quotation.' USING ERRCODE='TP409'; END IF;
+ SELECT id INTO report FROM public.inspection_reports WHERE appointment_id=a.id;
+ IF report IS NULL THEN RAISE EXCEPTION 'Record the current inspection before requesting approval.' USING ERRCODE='TP409'; END IF;
+ FOR line IN SELECT value FROM jsonb_array_elements(p->'lines') LOOP
+   k:=line->>'kind';qty:=(line->>'quantity')::int;
+   IF qty NOT BETWEEN 1 AND 1000 THEN RAISE invalid_parameter_value; END IF;
+   IF k='spare_part' THEN
+     part:=public.service_part_stock(b.id,(line->>'partId')::uuid,a.technician_id);
+     IF part IS NULL THEN RAISE EXCEPTION 'A part is not approved for this machine and service inventory.' USING ERRCODE='TP409'; END IF;
+     unit:=(part->>'unitMinor')::bigint;
+   ELSE
+     part:=NULL;unit:=(line->>'unitMinor')::bigint;
+     IF k NOT IN ('labor','consumable') OR unit IS NULL OR unit NOT BETWEEN 0 AND 100000000 THEN RAISE invalid_parameter_value; END IF;
+   END IF;
+   amount:=qty*unit;sub:=sub+amount;
+   IF k='spare_part' THEN parts:=parts+amount; ELSE labor:=labor+amount; END IF;
+   lines:=lines||jsonb_build_array(jsonb_build_object('kind',k,'part',part,'description',COALESCE(part->>'name',line->>'description'),
+     'quantity',qty,'unitMinor',unit::text,'lineMinor',amount::text));
+ END LOOP;
+ IF jsonb_array_length(lines) NOT BETWEEN 1 AND 25 THEN RAISE invalid_parameter_value; END IF;
+ discount:=COALESCE((p->>'discountMinor')::bigint,0);
+ IF discount<0 OR discount>sub THEN RAISE EXCEPTION 'The discount exceeds the submitted subtotal.' USING ERRCODE='TP409'; END IF;
+ SELECT LEAST(sub-discount,COALESCE(SUM(pay.amount_minor-pay.refunded_minor),0)) INTO credit
+ FROM public.service_payment_purposes purpose JOIN public.payments pay ON pay.id=purpose.payment_id
+ WHERE purpose.booking_id=b.id AND purpose.purpose IN ('visit','fixed') AND purpose.charge_state='applied';
+ rate:=COALESCE((b.pricing_snapshot->>'taxBps')::int,0);
+ total:=sub-discount-credit;
+ tax:=round(total::numeric*rate/(10000+rate))::bigint;
+ SELECT COALESCE(max(version),0)+1 INTO rev FROM public.service_quotes WHERE booking_id=b.id;
+ validity:=now()+make_interval(hours=>(p->>'validHours')::int);
+ snapshot:=jsonb_build_object('version',rev,'lines',lines,'subtotalMinor',sub::text,'discountMinor',discount::text,
+  'creditMinor',credit::text,'taxMinor',tax::text,'totalMinor',total::text,'currency','INR','terms',p->>'terms',
+  'estimatedMinutes',(p->>'estimatedMinutes')::int,'warrantyDays',b.policy_snapshot->'warrantyDays');
+ UPDATE public.service_quotes SET status='superseded' WHERE booking_id=b.id AND status IN ('pending_approval','clarification');
+ INSERT INTO public.service_quotes(booking_id,inspection_report_id,technician_id,labor_charge_minor,parts_total_minor,inspection_credit_minor,tax_minor,
+  payable_total_minor,version,expires_at,snapshot)
+ VALUES(b.id,report,a.technician_id,labor,parts,credit,tax,total,rev,validity,snapshot) RETURNING id INTO quote;
+ INSERT INTO public.service_quote_items(quote_id,service_part_id,item_type,description,quantity,unit_price_minor,line_total_minor)
+  SELECT quote,(l#>>'{part,partId}')::uuid,l->>'kind',l->>'description',(l->>'quantity')::int,
+   (l->>'unitMinor')::bigint,(l->>'lineMinor')::bigint FROM jsonb_array_elements(lines) l;
+ PERFORM public.service_set_state(b.id,'quote_pending',p_actor);
+ PERFORM public.service_notify(b.id,b.customer_id,'service.quote.submitted','Repair quote ready','Review the itemized quote before repair begins.');
+ PERFORM public.identity_audit(p_actor,'service.quote.submitted','service_quote',quote,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',quote,'version',rev,'totalMinor',total::text));
+END $$;
+
+CREATE FUNCTION public.service_move_part(p_stock uuid,p_kind text,p_delta numeric,p_booking uuid,p_actor uuid)
+RETURNS void LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.inventory_movements(inventory_id,movement_type,delta_qty,reference_type,reference_id,actor_id,balance_after)
+ SELECT id,p_kind,p_delta,'service_booking',p_booking,p_actor,
+ jsonb_build_object('physical',available_qty::text,'reserved',reserved_qty::text,'sellable',sellable_qty::text,'version',version)
+ FROM public.inventories WHERE id=p_stock
+$$;
+
+CREATE FUNCTION public.service_reserve_parts(p_quote uuid,p_actor uuid) RETURNS void
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE q public.service_quotes; item record;
+BEGIN
+ SELECT * INTO q FROM public.service_quotes WHERE id=p_quote;
+ IF EXISTS(SELECT 1 FROM jsonb_array_elements(q.snapshot->'lines') l WHERE l->>'kind'='spare_part'
+  AND public.service_part_stock(q.booking_id,(l#>>'{part,id}')::uuid,q.technician_id) IS NULL) THEN
+   RAISE EXCEPTION 'A part is unavailable from approved service stock.' USING ERRCODE='TP411';
+ END IF;
+ FOR item IN SELECT i.id, sum((l->>'quantity')::int)::int AS units FROM jsonb_array_elements(q.snapshot->'lines') l
+  JOIN public.inventories i ON i.id=(l#>>'{part,inventoryId}')::uuid GROUP BY i.location_id,i.id ORDER BY i.location_id,i.id LOOP
+   UPDATE public.inventories SET reserved_qty=reserved_qty+item.units,version=version+1 WHERE id=item.id AND sellable_qty>=item.units;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Required parts changed. No repair payment was started.' USING ERRCODE='TP411'; END IF;
+   INSERT INTO public.service_part_allocations VALUES(p_quote,item.id,item.units,'reserved');
+   PERFORM public.service_move_part(item.id,'reserve',-item.units,q.booking_id,p_actor);
+ END LOOP;
+END $$;
+
+CREATE FUNCTION public.service_finish_parts(p_quote uuid,p_actor uuid,p_install boolean)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE q public.service_quotes; item record;
+BEGIN
+ SELECT * INTO q FROM public.service_quotes WHERE id=p_quote;
+ FOR item IN SELECT s.inventory_id,s.quantity FROM public.service_part_allocations s JOIN public.inventories i ON i.id=s.inventory_id
+ WHERE s.quote_id=p_quote AND s.state='reserved' ORDER BY i.location_id,i.id FOR UPDATE OF s LOOP
+   UPDATE public.inventories SET reserved_qty=reserved_qty-item.quantity,version=version+1,
+    available_qty=available_qty-CASE WHEN p_install THEN item.quantity ELSE 0 END
+   WHERE id=item.inventory_id AND reserved_qty>=item.quantity AND (NOT p_install OR available_qty>=item.quantity);
+   IF NOT FOUND THEN RAISE EXCEPTION 'Service inventory requires reconciliation.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.service_part_allocations SET state=CASE WHEN p_install THEN 'installed' ELSE 'released' END
+    WHERE quote_id=p_quote AND inventory_id=item.inventory_id;
+   PERFORM public.service_move_part(item.inventory_id,CASE WHEN p_install THEN 'commit_sale' ELSE 'release' END,
+    CASE WHEN p_install THEN -item.quantity ELSE item.quantity END,q.booking_id,p_actor);
+ END LOOP;
+END $$;
+
+CREATE FUNCTION public.service_respond_quote(p_actor uuid,p_booking uuid,p_quote uuid,p_key uuid,p jsonb,p_pay boolean,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; q public.service_quotes; action text:=p->>'action'; next_state text; result jsonb; scope text:='service.quote.respond';
+BEGIN
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('bookingId',p_booking,'quoteId',p_quote));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND customer_id=p_actor FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO q FROM public.service_quotes WHERE id=p_quote AND booking_id=b.id AND version IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF b.status<>'quote_pending' OR q.status NOT IN ('pending_approval','clarification') OR q.expires_at<=clock_timestamp()
+  OR q.version IS DISTINCT FROM (p->>'version')::int THEN
+   RAISE EXCEPTION 'Review the latest unexpired quotation.' USING ERRCODE='TP409';
+ END IF;
+ IF action='approve' THEN
+  IF q.payable_total_minor::text IS DISTINCT FROM p->>'totalMinor' THEN
+    RAISE EXCEPTION 'The requested approval amount does not match the quotation.' USING ERRCODE='TP409'; END IF;
+  IF q.payable_total_minor>0 AND NOT p_pay THEN RAISE EXCEPTION 'Online service payment is unavailable.' USING ERRCODE='TP503'; END IF;
+  PERFORM public.service_reserve_parts(q.id,p_actor);
+  UPDATE public.service_quotes SET status='approved',approved_at=now(),approved_by=p_actor WHERE id=q.id;
+  UPDATE public.service_bookings SET total_authorized_minor=total_authorized_minor+q.payable_total_minor WHERE id=b.id;
+  INSERT INTO public.service_work_orders(booking_id,quote_id,technician_id) VALUES(b.id,q.id,q.technician_id) ON CONFLICT(booking_id) DO UPDATE
+   SET quote_id=EXCLUDED.quote_id,technician_id=EXCLUDED.technician_id,status='authorized' WHERE service_work_orders.status='void';
+  IF q.payable_total_minor>0 THEN
+   PERFORM public.service_add_payment(b.id,NULL,q.id,'repair',q.payable_total_minor);
+   INSERT INTO public.background_jobs(job_type,payload,run_after) VALUES('service.expire_quote_payment',jsonb_build_object('quoteId',q.id),
+     GREATEST(now()+interval '10 minutes',LEAST(q.expires_at,now()+interval '30 minutes')));
+  END IF;
+  next_state:='approved'; PERFORM public.service_set_state(b.id,'quote_approved',p_actor);
+ ELSIF action IN ('reject','clarification') THEN
+  next_state:=CASE WHEN action='reject' THEN 'rejected' ELSE action END;
+  UPDATE public.service_quotes SET status=next_state,rejected_at=CASE WHEN action='reject' THEN now() END,response_message=p->>'reason' WHERE id=q.id;
+  IF action='reject' THEN PERFORM public.service_set_state(b.id,'inspection',p_actor); END IF;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.quote.'||next_state,'service_quote',q.id,p_request);
+ PERFORM public.service_notify(b.id,(SELECT user_id FROM public.technicians WHERE id=q.technician_id),'service.quote.'||next_state,
+   'Customer responded to a service quote','Open the job for the customer decision.',true);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',q.id,'status',next_state));
+END $$;
+
+CREATE FUNCTION public.service_work_action(p_actor uuid,p_booking uuid,p_action text,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; a public.service_appointments; work public.service_work_orders; authorized boolean; report boolean;
+ outcome text:=p->>'outcome';
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO a FROM public.service_appointments WHERE booking_id=b.id AND status='in_progress' FOR UPDATE;
+ SELECT * INTO work FROM public.service_work_orders WHERE booking_id=b.id FOR UPDATE;
+ IF p_action='confirm' THEN
+   IF b.customer_id<>p_actor THEN RETURN NULL; END IF;
+   IF b.status='completed' AND work.status='completed' THEN RETURN jsonb_build_object('id',b.id,'status','completed'); END IF;
+   IF b.status<>'completion_pending' OR work.status<>'reported' OR a.id IS NULL THEN
+    RAISE EXCEPTION 'There is no completion report ready to confirm.' USING ERRCODE='TP409'; END IF;
+   PERFORM public.service_finish_parts(work.quote_id,p_actor,(work.completion->>'outcome')='repaired');
+   UPDATE public.service_work_orders SET status='completed',completed_at=now() WHERE id=work.id;
+   UPDATE public.service_appointments SET status='completed' WHERE id=a.id;
+   UPDATE public.booking_assignments SET status='completed' WHERE appointment_id=a.id;
+   UPDATE public.technicians SET completed_jobs_count=completed_jobs_count+1 WHERE id=a.technician_id;
+   IF (work.completion->>'outcome')='repaired' AND COALESCE((b.policy_snapshot->>'warrantyDays')::int,0)>0 AND b.warranty_claim_id IS NULL THEN
+     INSERT INTO public.service_warranties(booking_id,coverage_summary,expires_at)
+     VALUES(b.id,'Work recorded in the confirmed service report',now()+make_interval(days=>(b.policy_snapshot->>'warrantyDays')::int));
+   END IF;
+   PERFORM public.service_set_state(b.id,'completed',p_actor);
+ ELSE
+   IF NOT public.service_can_work(p_actor,a.technician_id) THEN RETURN NULL; END IF;
+   report:=EXISTS(SELECT 1 FROM public.inspection_reports WHERE appointment_id=a.id);
+   authorized:=work.id IS NOT NULL AND work.status IN ('authorized','working','awaiting_parts')
+    AND NOT EXISTS(SELECT 1 FROM public.service_payment_purposes WHERE quote_id=work.quote_id AND charge_state<>'applied');
+   IF p_action='start' AND b.status IN ('quote_approved','inspection') AND report
+      AND (authorized OR b.pricing_snapshot->>'purpose'='fixed' OR b.warranty_claim_id IS NOT NULL) THEN
+     INSERT INTO public.service_work_orders(booking_id,technician_id,status) VALUES(b.id,a.technician_id,'working')
+     ON CONFLICT(booking_id) DO UPDATE SET status='working',technician_id=a.technician_id;
+     UPDATE public.booking_assignments SET status='in_progress' WHERE appointment_id=a.id;
+     PERFORM public.service_set_state(b.id,'in_progress',p_actor);
+   ELSIF p_action='pause' AND report AND b.status IN ('inspection','quote_pending','quote_approved','in_progress') THEN
+     UPDATE public.service_work_orders SET status='awaiting_parts' WHERE booking_id=b.id;
+     UPDATE public.service_appointments SET status='completed',note=p->>'notes' WHERE id=a.id;
+     UPDATE public.booking_assignments SET status='completed' WHERE appointment_id=a.id;
+     PERFORM public.service_set_state(b.id,'awaiting_parts',p_actor,p->>'notes');
+   ELSIF p_action='report' AND report AND ((outcome='repaired' AND b.status='in_progress' AND work.status='working') OR
+    (outcome IN ('inspection_only','unrepairable') AND b.status='inspection' AND work.id IS NULL)) THEN
+     IF EXISTS(SELECT 1 FROM public.service_quotes q CROSS JOIN LATERAL jsonb_array_elements(q.snapshot->'lines') item
+       WHERE q.id=work.quote_id AND item->>'kind'='spare_part' AND NOT COALESCE((p->'installedPartIds') ? (item#>>'{part,id}'),false)) THEN
+       RAISE EXCEPTION 'Confirm every installed quoted part. Ask service operations to reconcile unused paid parts.' USING ERRCODE='TP409';
+     END IF;
+     INSERT INTO public.service_work_orders(booking_id,technician_id,status,completion,reported_at)
+      VALUES(b.id,a.technician_id,'reported',p,now()) ON CONFLICT(booking_id) DO UPDATE
+      SET status='reported',completion=EXCLUDED.completion,reported_at=now(),technician_id=a.technician_id;
+     PERFORM public.service_set_state(b.id,'completion_pending',p_actor);
+   ELSE RAISE EXCEPTION 'This action requires an active visit and applicable authorizations.' USING ERRCODE='TP409';
+   END IF;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.work.'||p_action,'service_booking',b.id,p_request);
+ RETURN jsonb_build_object('id',b.id,'status',(SELECT status FROM public.service_bookings WHERE id=b.id));
+END $$;
+
+ALTER TABLE public.service_arrival_challenges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_compatible_stock ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_part_allocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_work_orders ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_arrival_challenges,public.service_compatible_stock,public.service_part_allocations,public.service_work_orders,
+ public.service_quotes,public.service_quote_items,public.inspection_reports FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.service_quote_immutable(),public.service_arrival_code(uuid,uuid),public.service_verify_arrival(uuid,uuid,text,text,text),
+ public.service_record_inspection(uuid,uuid,jsonb,text),public.service_part_stock(uuid,uuid,uuid),public.service_submit_quote(uuid,uuid,uuid,jsonb,text),
+ public.service_move_part(uuid,text,numeric,uuid,uuid),public.service_reserve_parts(uuid,uuid),public.service_finish_parts(uuid,uuid,boolean),
+ public.service_respond_quote(uuid,uuid,uuid,uuid,jsonb,boolean,text),public.service_work_action(uuid,uuid,text,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.service_arrival_code(uuid,uuid),public.service_verify_arrival(uuid,uuid,text,text,text),
+  public.service_record_inspection(uuid,uuid,jsonb,text),public.service_submit_quote(uuid,uuid,uuid,jsonb,text),
+  public.service_respond_quote(uuid,uuid,uuid,uuid,jsonb,boolean,text),public.service_work_action(uuid,uuid,text,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0027_service_inspection_quotes_work.sql
+
+-- >>> BEGIN MIGRATION: 0028_service_payments.sql
+ALTER TABLE public.service_payment_purposes ADD COLUMN expires_at timestamptz;
+CREATE TABLE public.service_capture_receipts (
+ provider_payment_id text PRIMARY KEY,provider_order_id text NOT NULL,
+ payment_id uuid NOT NULL UNIQUE REFERENCES public.payments(id) ON DELETE RESTRICT,
+ booking_id uuid NOT NULL REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ applied boolean NOT NULL,created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.service_capture_receipts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_capture_receipts FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.service_refund_cancelled_booking(p_booking uuid,p_actor uuid,p_reason text)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE item record;
+BEGIN
+ FOR item IN SELECT p.id,p.amount_minor-p.refunded_minor AS amount FROM public.service_payment_purposes link
+   JOIN public.payments p ON p.id=link.payment_id WHERE link.booking_id=p_booking AND link.charge_state='applied'
+   AND p.status IN ('captured','partially_refunded') ORDER BY p.id
+ LOOP
+  PERFORM public.commerce_open_refund(item.id,'service-cancel:'||item.id,item.amount,
+    COALESCE(p_reason,'Service booking cancelled'),p_actor,NULL,NULL);
+ END LOOP;
+END $$;
+
+ALTER TABLE public.service_work_orders DROP CONSTRAINT service_work_orders_status_check;
+ALTER TABLE public.service_work_orders ADD CHECK(status IN ('authorized','working','awaiting_parts','reported','completed','disputed','void'));
+
+CREATE FUNCTION public.service_expire_quote_payment(p_quote uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; q public.service_quotes; charge public.service_payment_purposes;
+BEGIN
+ SELECT * INTO q FROM public.service_quotes WHERE id=p_quote;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=q.booking_id FOR UPDATE;
+ SELECT * INTO q FROM public.service_quotes WHERE id=p_quote FOR UPDATE;
+ SELECT * INTO charge FROM public.service_payment_purposes WHERE quote_id=p_quote AND charge_state='pending' FOR UPDATE;
+ IF NOT FOUND OR charge.expires_at>clock_timestamp() THEN RETURN false; END IF;
+ UPDATE public.service_payment_purposes SET charge_state='void' WHERE payment_id=charge.payment_id;
+ UPDATE public.service_quotes SET status='expired' WHERE id=p_quote AND status='approved';
+ UPDATE public.service_work_orders SET status='void' WHERE quote_id=p_quote AND status='authorized';
+ PERFORM public.service_finish_parts(p_quote,NULL,false);
+ UPDATE public.service_bookings SET total_authorized_minor=total_authorized_minor-q.payable_total_minor WHERE id=b.id;
+ IF b.status='quote_approved' THEN PERFORM public.service_set_state(b.id,'inspection',NULL,'Repair payment expired'); END IF;
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.service_set_charge_deadline() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.purpose='repair' THEN
+  SELECT GREATEST(now()+interval '10 minutes',LEAST(expires_at,now()+interval '30 minutes')) INTO NEW.expires_at
+   FROM public.service_quotes WHERE id=NEW.quote_id;
+ ELSE SELECT expires_at INTO NEW.expires_at FROM public.service_appointments WHERE id=NEW.appointment_id; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_charge_deadline BEFORE INSERT ON public.service_payment_purposes
+ FOR EACH ROW EXECUTE FUNCTION public.service_set_charge_deadline();
+
+ALTER FUNCTION public.commerce_claim_intent(uuid) RENAME TO commerce_claim_product_intent;
+CREATE FUNCTION public.commerce_claim_intent(p_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE link public.service_payment_purposes; pay public.payments; first_attempt boolean;
+BEGIN
+ SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=p_id;
+ IF NOT FOUND THEN RETURN public.commerce_claim_product_intent(p_id); END IF;
+ PERFORM 1 FROM public.service_bookings WHERE id=link.booking_id FOR UPDATE;
+ SELECT * INTO pay FROM public.payments WHERE id=p_id AND provider='razorpay' FOR UPDATE;
+ IF NOT FOUND OR pay.intent_state IN ('ready','exception') OR pay.intent_state IS NULL THEN RETURN NULL; END IF;
+ first_attempt:=pay.intent_state='queued';
+ IF first_attempt THEN
+   SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=p_id;
+   IF link.charge_state<>'pending' OR link.expires_at<=clock_timestamp() THEN
+    UPDATE public.payments SET status='cancelled',intent_state='exception' WHERE id=p_id;RETURN NULL;
+   END IF;
+   UPDATE public.payments SET intent_state='creating',intent_started_at=now() WHERE id=p_id RETURNING * INTO pay;
+ END IF;
+ RETURN jsonb_build_object('id',pay.id,'amountMinor',pay.amount_minor::text,'currency',pay.currency,'receipt','tp_'||replace(pay.id::text,'-',''),
+  'create',first_attempt,'startedAt',pay.intent_started_at);
+END $$;
+
+ALTER FUNCTION public.commerce_apply_capture(text,text,bigint,text) RENAME TO commerce_apply_product_capture;
+CREATE FUNCTION public.commerce_apply_capture(p_order text,p_ref text,p_value bigint,p_currency text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE pay public.payments; b public.service_bookings; link public.service_payment_purposes; visit public.service_appointments;
+ saved public.service_capture_receipts; q public.service_quotes; use_capture boolean; capture uuid;
+BEGIN
+ IF p_ref IS NULL OR p_order IS NULL THEN RETURN 'mismatch'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended('razorpay.capture:'||p_ref,2305));
+ SELECT p.* INTO pay FROM public.payments p JOIN public.service_payment_purposes l ON l.payment_id=p.id
+  WHERE p.provider='razorpay' AND p.provider_order_id=p_order AND p.intent_state='ready';
+ SELECT * INTO saved FROM public.service_capture_receipts WHERE provider_payment_id=p_ref;
+ IF saved.provider_payment_id IS NOT NULL THEN
+   IF saved.provider_order_id<>p_order THEN
+    PERFORM public.commerce_exception('service-cross-order:'||p_ref,pay.id,COALESCE(pay.amount_minor,0),p_value,'Provider capture is associated with a different order.');
+    RETURN 'mismatch';
+   END IF;
+   RETURN CASE WHEN saved.applied THEN 'confirmed' ELSE 'reconciliation' END;
+ END IF;
+ IF pay.id IS NULL THEN RETURN public.commerce_apply_product_capture(p_order,p_ref,p_value,p_currency); END IF;
+ SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=pay.id;
+ SELECT * INTO b FROM public.service_bookings WHERE id=link.booking_id FOR UPDATE;
+ SELECT * INTO pay FROM public.payments WHERE id=pay.id FOR UPDATE;
+ SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=pay.id FOR UPDATE;
+ IF pay.amount_minor IS DISTINCT FROM p_value OR pay.currency IS DISTINCT FROM p_currency
+  OR EXISTS(SELECT 1 FROM public.commerce_captures WHERE provider_payment_id=p_ref) THEN
+  PERFORM public.commerce_exception('service-capture-mismatch:'||p_ref,pay.id,pay.amount_minor,p_value,'Provider reference, amount or currency differs from the service charge.');
+  RETURN 'mismatch';
+ END IF;
+ IF link.purpose='repair' THEN
+  SELECT * INTO q FROM public.service_quotes WHERE id=link.quote_id FOR UPDATE;
+  IF link.charge_state='pending' AND link.expires_at<=clock_timestamp() THEN PERFORM public.service_expire_quote_payment(q.id); END IF;
+  use_capture:=link.charge_state='pending' AND link.expires_at>clock_timestamp() AND b.status='quote_approved' AND q.status='approved';
+ ELSE
+  SELECT * INTO visit FROM public.service_appointments WHERE id=link.appointment_id FOR UPDATE;
+  IF visit.status='hold' AND visit.expires_at<=clock_timestamp() THEN PERFORM public.service_expire_appointment(visit.id); END IF;
+  use_capture:=link.charge_state='pending' AND b.status='awaiting_payment' AND visit.status='hold'
+    AND visit.expires_at>clock_timestamp() AND EXISTS(SELECT 1 FROM public.technicians t
+     WHERE t.id=visit.technician_id AND public.service_can_work(t.user_id,t.id));
+ END IF;
+ use_capture:=COALESCE(use_capture,false) AND pay.provider_payment_id IS NULL;
+ IF pay.provider_payment_id IS NULL THEN
+   UPDATE public.payments SET provider_payment_id=p_ref,status='captured',captured_at=now() WHERE id=pay.id RETURNING id INTO capture;
+   UPDATE public.service_payment_purposes SET charge_state=CASE WHEN use_capture THEN 'applied' ELSE 'reconciliation' END WHERE payment_id=pay.id;
+ ELSE
+   INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,provider_order_id,provider_payment_id,currency,amount_minor,status,captured_at)
+   VALUES(pay.payer_user_id,'service_booking',b.id,'razorpay',p_order,p_ref,p_currency,p_value,'captured',now()) RETURNING id INTO capture;
+ END IF;
+ INSERT INTO public.service_capture_receipts VALUES(p_ref,p_order,capture,b.id,use_capture,now());
+ PERFORM public.commerce_post_ledger('capture',capture,p_value,'escrow_holding','customer_receivable',b.customer_id,NULL);
+ IF NOT use_capture THEN
+   PERFORM public.commerce_exception('service-capture:'||p_ref,capture,p_value,p_value,'Service appointment expired or the commercial charge was already applied.');
+   PERFORM public.commerce_open_refund(capture,'service-capture:'||p_ref,p_value,'Service capture requires refund review',b.customer_id,NULL,NULL);
+   IF b.status='awaiting_payment' THEN PERFORM public.service_set_state(b.id,'exception',NULL,'Captured payment requires rescheduling or refund review'); END IF;
+   PERFORM public.service_notify(b.id,b.customer_id,'service.payment.reconciliation','Payment under review','Service operations will review the payment before making a new appointment.');
+   RETURN 'reconciliation';
+ END IF;
+ IF link.purpose<>'repair' THEN PERFORM public.service_offer_appointment(b.id,visit.id,NULL); END IF;
+ PERFORM public.service_notify(b.id,b.customer_id,'service.payment.received','Service payment received','Open your booking to review the payment and appointment.');
+ RETURN 'confirmed';
+END $$;
+
+ALTER FUNCTION public.commerce_record_refund(uuid,text,text,bigint,text,text) RENAME TO commerce_record_product_refund;
+
+-- The shared refund posting also serves bookings, which have no product order to notify.
+CREATE OR REPLACE FUNCTION public.commerce_notify_order(p_order uuid,p_event text,p_title text,p_text text) RETURNS void
+LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ WITH event AS (
+   INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+   SELECT 'order',o.id,p_event,'{}' FROM public.orders o WHERE o.id=p_order RETURNING id,aggregate_id
+ )
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ SELECT o.user_id,'order',p_title,p_text,'/orders/'||o.id::text,jsonb_build_object('orderId',o.id,'eventId',event.id)
+ FROM event JOIN public.orders o ON o.id=event.aggregate_id
+$$;
+
+CREATE FUNCTION public.commerce_record_refund(p_id uuid,p_ref text,p_payment text,p_amount bigint,p_currency text,p_status text)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; paid public.payments; outcome text; previous text;
+BEGIN
+ SELECT p.* INTO paid FROM public.payments p JOIN public.refunds r ON r.payment_id=p.id WHERE r.id=p_id;
+ IF paid.source_domain='service_booking' THEN
+   SELECT * INTO b FROM public.service_bookings WHERE id=paid.source_id FOR UPDATE;
+   SELECT status INTO previous FROM public.refunds WHERE id=p_id;
+ END IF;
+ outcome:=public.commerce_record_product_refund(p_id,p_ref,p_payment,p_amount,p_currency,p_status);
+ IF b.id IS NOT NULL AND previous<>'processed' AND outcome='processed' THEN
+   PERFORM public.service_notify(b.id,b.customer_id,'service.refund.processed','Service refund processed','Open your booking for the latest payment status.');
+ END IF;
+ RETURN outcome;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_payment_poll_reference(p_id uuid) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT p.provider_order_id FROM public.payments p WHERE p.id=p_id AND p.provider='razorpay'
+  AND p.source_domain IN ('product_order','service_booking') AND p.intent_state='ready' AND p.status='pending'
+$$;
+
+REVOKE ALL ON FUNCTION public.service_set_charge_deadline(),public.service_refund_cancelled_booking(uuid,uuid,text),public.service_expire_quote_payment(uuid),
+ public.commerce_claim_intent(uuid),public.commerce_apply_capture(text,text,bigint,text),public.commerce_record_refund(uuid,text,text,bigint,text,text)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  REVOKE EXECUTE ON FUNCTION public.commerce_apply_product_capture(text,text,bigint,text) FROM tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.commerce_apply_capture(text,text,bigint,text) TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  REVOKE EXECUTE ON FUNCTION public.commerce_claim_product_intent(uuid),public.commerce_record_product_refund(uuid,text,text,bigint,text,text)
+   FROM tailorpath_worker;
+  GRANT EXECUTE ON FUNCTION public.commerce_claim_intent(uuid),public.commerce_record_refund(uuid,text,text,bigint,text,text),
+   public.service_expire_quote_payment(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_schedule_reconciliation() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE checkouts int; intents int; refunds_seen int; failures int;
+BEGIN
+ -- Only one worker sweeps at a time. Claims and queue insertion share a transaction.
+ IF NOT pg_try_advisory_xact_lock(72004264) THEN RETURN '{}'::jsonb; END IF;
+ WITH due AS (
+   SELECT s.id FROM public.checkout_sessions s WHERE s.state='awaiting_payment' AND s.expires_at<=now()
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type='commerce.expire'
+      AND j.status IN ('queued','retry','running') AND j.payload->>'checkoutId'=s.id::text)
+   ORDER BY s.expires_at,s.id LIMIT 20
+ )
+ INSERT INTO public.background_jobs(job_type,payload) SELECT 'commerce.expire',jsonb_build_object('checkoutId',id) FROM due;
+ GET DIAGNOSTICS checkouts=ROW_COUNT;
+ WITH due AS (
+   SELECT p.id FROM public.payments p WHERE p.provider='razorpay' AND p.source_domain IN ('product_order','service_booking')
+    AND p.intent_state IN ('creating','ready') AND p.status IN ('created','pending')
+    AND p.created_at<=now()-interval '2 minutes' AND p.created_at>now()-interval '2 days'
+    AND COALESCE(p.commerce_reconcile_after,p.created_at)<=now()
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type IN ('commerce.payment_refresh','commerce.payment_intent')
+      AND j.status IN ('queued','retry','running') AND j.payload->>'paymentId'=p.id::text)
+   ORDER BY COALESCE(p.commerce_reconcile_after,p.created_at),p.id LIMIT 25 FOR UPDATE OF p SKIP LOCKED
+ ), claimed AS (
+   UPDATE public.payments p SET commerce_reconcile_after=now()+interval '10 minutes' FROM due WHERE p.id=due.id
+   RETURNING p.id,p.intent_state
+ )
+ INSERT INTO public.background_jobs(job_type,payload)
+ SELECT CASE WHEN intent_state='creating' THEN 'commerce.payment_intent' ELSE 'commerce.payment_refresh' END,
+   jsonb_build_object('paymentId',id) FROM claimed;
+ GET DIAGNOSTICS intents=ROW_COUNT;
+ WITH due AS (
+   SELECT r.id FROM public.refunds r WHERE r.commerce_key IS NOT NULL AND r.status='processing'
+    AND COALESCE(r.commerce_reconcile_after,r.updated_at)<=now() AND r.created_at>now()-interval '14 days'
+    AND NOT EXISTS(SELECT 1 FROM public.background_jobs j WHERE j.job_type='commerce.refund'
+      AND j.status IN ('queued','retry','running') AND j.payload->>'refundId'=r.id::text)
+   ORDER BY COALESCE(r.commerce_reconcile_after,r.updated_at),r.id LIMIT 25 FOR UPDATE OF r SKIP LOCKED
+ ), claimed AS (
+   UPDATE public.refunds r SET commerce_reconcile_after=now()+interval '30 minutes' FROM due WHERE r.id=due.id RETURNING r.id
+ )
+ INSERT INTO public.background_jobs(job_type,payload) SELECT 'commerce.refund',jsonb_build_object('refundId',id) FROM claimed;
+ GET DIAGNOSTICS refunds_seen=ROW_COUNT;
+ WITH failures_due AS (
+   SELECT j.id,j.job_type,
+    COALESCE(CASE WHEN j.job_type IN ('commerce.payment_refresh','commerce.payment_intent') THEN (j.payload->>'paymentId')::uuid END,r.payment_id) AS payment_id
+   FROM public.background_jobs j LEFT JOIN public.refunds r ON j.job_type='commerce.refund' AND r.id=(j.payload->>'refundId')::uuid
+   WHERE j.status='dead_letter' AND j.job_type IN ('commerce.payment_webhook','commerce.payment_intent','commerce.refund','commerce.payment_refresh')
+    AND NOT EXISTS(SELECT 1 FROM public.payment_reconciliation_records pr WHERE pr.exception_key='job:'||j.id::text)
+   ORDER BY j.updated_at,j.id LIMIT 50
+ )
+ INSERT INTO public.payment_reconciliation_records(reconciliation_date,provider,payment_id,expected_minor,reported_minor,status,notes,exception_key)
+ SELECT current_date,'razorpay',f.payment_id,COALESCE(p.amount_minor,0),0,'discrepancy','Worker reached retry limit for '||f.job_type,'job:'||f.id
+ FROM failures_due f LEFT JOIN public.payments p ON p.id=f.payment_id ON CONFLICT(exception_key) DO NOTHING;
+ GET DIAGNOSTICS failures=ROW_COUNT;
+ RETURN jsonb_build_object('expiredCheckouts',checkouts,'paymentChecks',intents,'refundChecks',refunds_seen,'deadLetters',failures);
+END $$;
+-- <<< END MIGRATION: 0028_service_payments.sql
+
+-- >>> BEGIN MIGRATION: 0029_service_operations_and_read_models.sql
+CREATE TABLE public.service_warranty_claims (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),warranty_id uuid NOT NULL REFERENCES public.service_warranties(id) ON DELETE RESTRICT,
+ customer_id uuid NOT NULL REFERENCES public.profiles(id),issue text NOT NULL,
+ status text NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','approved','rejected','scheduled','resolved')),
+ rework_booking_id uuid UNIQUE REFERENCES public.service_bookings(id),decision_note text,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX service_one_open_warranty_claim ON public.service_warranty_claims(warranty_id) WHERE status IN ('requested','approved','scheduled');
+ALTER TABLE public.service_bookings ADD FOREIGN KEY(warranty_claim_id) REFERENCES public.service_warranty_claims(id);
+CREATE TABLE public.service_dispute_context (
+ dispute_id uuid PRIMARY KEY REFERENCES public.disputes(id) ON DELETE RESTRICT,prior_status text NOT NULL
+);
+ALTER TABLE public.service_warranty_claims ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.service_dispute_context ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_warranty_claims,public.service_dispute_context,public.service_warranties,public.service_reviews FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.service_save_machine(p_actor uuid,p_id uuid,p jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE m public.service_machines; source_product uuid:=(p->>'productId')::uuid;
+BEGIN
+ IF source_product IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.products x JOIN public.categories c ON c.id=x.category_id
+  WHERE x.id=source_product AND x.moderation_status='published' AND c.slug IN ('domestic-machines','industrial-machines','embroidery-machines','overlock-machines','sewing-machines')) THEN
+   RAISE EXCEPTION 'Choose a published sewing machine.' USING ERRCODE='TP409';
+ END IF;
+ IF p_id IS NULL THEN
+   INSERT INTO public.service_machines(customer_id,product_id,nickname,brand,model,machine_class,purchased_on,serial_number,warranty_note)
+   VALUES(p_actor,source_product,p->>'nickname',p->>'brand',p->>'model',p->>'machineClass',(p->>'purchasedOn')::date,p->>'serialNumber',p->>'warranty')
+   RETURNING * INTO m;
+ ELSIF p='{}'::jsonb THEN
+   UPDATE public.service_machines SET archived_at=now() WHERE id=p_id AND customer_id=p_actor AND archived_at IS NULL RETURNING * INTO m;
+ ELSE
+   UPDATE public.service_machines SET product_id=source_product,nickname=p->>'nickname',brand=p->>'brand',
+   model=p->>'model',machine_class=p->>'machineClass',purchased_on=(p->>'purchasedOn')::date,serial_number=p->>'serialNumber',warranty_note=p->>'warranty'
+   WHERE id=p_id AND customer_id=p_actor AND archived_at IS NULL RETURNING * INTO m;
+ END IF;
+ RETURN CASE WHEN m.id IS NULL THEN NULL ELSE to_jsonb(m)-'customer_id' END;
+END $$;
+
+CREATE FUNCTION public.service_save_calendar(p_actor uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE tech uuid; rid uuid; calendar_action text:=p->>'action';
+BEGIN
+ SELECT id INTO tech FROM public.technicians WHERE user_id=p_actor AND is_active AND verification_status='approved' FOR UPDATE;
+ IF tech IS NULL OR NOT public.service_can_work(p_actor,tech) THEN RAISE insufficient_privilege; END IF;
+ IF calendar_action='window' THEN
+   INSERT INTO public.technician_availability(technician_id,slot_date,weekday,start_time,end_time,is_available)
+   VALUES(tech,(p->>'date')::date,(p->>'weekday')::smallint,(p->>'starts')::time,(p->>'ends')::time,COALESCE((p->>'available')::boolean,true))
+   ON CONFLICT DO NOTHING RETURNING id INTO rid;
+   IF rid IS NULL THEN RAISE EXCEPTION 'A window with this calendar start already exists.' USING ERRCODE='TP409'; END IF;
+ ELSIF calendar_action='block' THEN
+   INSERT INTO public.service_calendar_blocks(technician_id,period,reason) VALUES(tech,
+    tstzrange((p->>'from')::timestamptz,(p->>'to')::timestamptz,'[)'),p->>'reason') RETURNING id INTO rid;
+ ELSIF calendar_action='remove-window' THEN
+   DELETE FROM public.technician_availability WHERE id=(p->>'id')::uuid AND technician_id=tech RETURNING id INTO rid;
+ ELSIF calendar_action='remove-block' THEN
+   DELETE FROM public.service_calendar_blocks WHERE id=(p->>'id')::uuid AND technician_id=tech RETURNING id INTO rid;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ IF rid IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'service.calendar.'||calendar_action,'technician',tech,p_request);
+ RETURN jsonb_build_object('id',rid);
+END $$;
+
+CREATE FUNCTION public.service_warranty_action(p_actor uuid,p_source uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE w public.service_warranties; b public.service_bookings; claim public.service_warranty_claims; book uuid; visit uuid;
+ start_at timestamptz; outcome text:=p->>'action'; result jsonb; scope text:='service.warranty';
+BEGIN
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('source',p_source));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ IF outcome='request' THEN
+   SELECT * INTO b FROM public.service_bookings WHERE id=p_source AND customer_id=p_actor FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   SELECT * INTO w FROM public.service_warranties WHERE booking_id=b.id FOR UPDATE;
+   IF NOT FOUND OR w.status<>'active' OR w.expires_at<=now() OR b.status<>'completed' THEN
+     RAISE EXCEPTION 'This completed repair is outside an active warranty.' USING ERRCODE='TP409'; END IF;
+   INSERT INTO public.service_warranty_claims(warranty_id,customer_id,issue) VALUES(w.id,p_actor,p->>'reason') RETURNING * INTO claim;
+   UPDATE public.service_warranties SET status='claimed' WHERE id=w.id;
+ ELSE
+   IF NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+   SELECT * INTO claim FROM public.service_warranty_claims WHERE id=p_source FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   SELECT * INTO w FROM public.service_warranties WHERE id=claim.warranty_id FOR UPDATE;
+   SELECT * INTO b FROM public.service_bookings WHERE id=w.booking_id FOR UPDATE;
+   IF outcome IN ('approve','reject') AND claim.status='requested' THEN
+    UPDATE public.service_warranty_claims SET status=CASE WHEN outcome='approve' THEN 'approved' ELSE 'rejected' END,
+     decision_note=p->>'reason' WHERE id=claim.id RETURNING * INTO claim;
+    IF outcome='reject' THEN UPDATE public.service_warranties SET status=CASE WHEN expires_at>now() THEN 'active' ELSE 'expired' END WHERE id=w.id; END IF;
+   ELSIF outcome='schedule' AND claim.status='approved' THEN
+    start_at:=(p->>'start')::timestamptz;
+    INSERT INTO public.service_bookings(customer_id,service_id,status,machine_id,machine_brand,machine_model,machine_class,issue_summary,address_snapshot,
+     service_pin_code,scheduled_start_at,scheduled_end_at,inspection_fee_minor,pricing_snapshot,policy_snapshot,warranty_claim_id)
+    VALUES(b.customer_id,b.service_id,'requested',b.machine_id,b.machine_brand,b.machine_model,b.machine_class,claim.issue,b.address_snapshot,
+     b.service_pin_code,start_at,start_at+make_interval(mins=>(b.policy_snapshot->>'durationMinutes')::int),0,
+     b.pricing_snapshot||'{"purpose":"warranty","dueMinor":"0","visitMinor":"0","baseMinor":"0"}',b.policy_snapshot,claim.id)
+    RETURNING id INTO book;
+    visit:=public.service_reserve_appointment(book,start_at,'hold',now()+interval '15 minutes',(p->>'technicianId')::uuid,NULL);
+    PERFORM public.service_offer_appointment(book,visit,p_actor);
+    UPDATE public.service_warranty_claims SET status='scheduled',rework_booking_id=book,decision_note=p->>'reason'
+     WHERE id=claim.id RETURNING * INTO claim;
+   ELSE RAISE EXCEPTION 'This warranty action is unavailable.' USING ERRCODE='TP409';
+   END IF;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.warranty.'||outcome,'service_warranty_claim',claim.id,p_request);
+ PERFORM public.service_notify(b.id,b.customer_id,'service.warranty.'||outcome,'Warranty claim updated','Open the original booking to review your warranty claim.');
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',claim.id,'status',claim.status,'bookingId',claim.rework_booking_id));
+END $$;
+
+CREATE FUNCTION public.service_close_warranty_rework() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.warranty_claim_id IS NOT NULL AND NEW.status='completed' AND OLD.status IS DISTINCT FROM 'completed' THEN
+   UPDATE public.service_warranty_claims SET status='resolved' WHERE id=NEW.warranty_claim_id AND status='scheduled';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_warranty_rework AFTER UPDATE OF status ON public.service_bookings
+ FOR EACH ROW EXECUTE FUNCTION public.service_close_warranty_rework();
+
+CREATE FUNCTION public.service_customer_feedback(p_actor uuid,p_booking uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; tech uuid; rid uuid; feedback text:=p->>'action'; result jsonb; scope text:='service.feedback';
+BEGIN
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('bookingId',p_booking));
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND customer_id=p_actor AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF feedback='review' THEN
+   IF b.status<>'completed' THEN RAISE EXCEPTION 'A review requires a confirmed completed service.' USING ERRCODE='TP409'; END IF;
+   SELECT technician_id INTO tech FROM public.service_work_orders WHERE booking_id=b.id AND status='completed';
+   IF tech IS NULL THEN RAISE EXCEPTION 'No verified completed technician visit was found.' USING ERRCODE='TP409'; END IF;
+   PERFORM 1 FROM public.technicians WHERE id=tech FOR UPDATE;
+   INSERT INTO public.service_reviews(booking_id,technician_id,customer_id,rating,comment)
+    VALUES(b.id,tech,p_actor,(p->>'rating')::int,p->>'message') RETURNING id INTO rid;
+   UPDATE public.technicians SET rating_avg=metrics.rating,rating_count=metrics.total
+    FROM (SELECT avg(rating)::numeric(3,2) AS rating,count(*)::int AS total FROM public.service_reviews WHERE technician_id=tech) metrics WHERE id=tech;
+ ELSIF feedback='dispute' THEN
+   IF b.status IN ('awaiting_payment','cancelled','disputed','refunded') THEN
+    RAISE EXCEPTION 'This case already has an exception or is outside the dispute path.' USING ERRCODE='TP409'; END IF;
+   INSERT INTO public.disputes(opened_by,entity_type,entity_id,reason_code,description) VALUES(p_actor,'service_booking',b.id,p->>'reason',p->>'message')
+    RETURNING id INTO rid;
+   INSERT INTO public.service_dispute_context VALUES(rid,b.status);
+   UPDATE public.settlements payout SET status='on_hold' FROM public.service_settlement_details d
+    WHERE d.booking_id=b.id AND payout.id=d.settlement_id AND payout.status IN ('pending','approved');
+   PERFORM public.service_set_state(b.id,'disputed',p_actor);
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.feedback.'||feedback,'service_booking',b.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',rid));
+END $$;
+
+CREATE FUNCTION public.service_configure(p_actor uuid,p_kind text,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rid uuid; tech uuid; source uuid; label text;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+ IF p_kind='category' THEN
+   INSERT INTO public.service_categories(slug,name,description,is_active,sort_order)
+   VALUES(p->>'slug',p->>'name',p->>'description',(p->>'active')::boolean,(p->>'sortOrder')::int)
+   ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,is_active=EXCLUDED.is_active,sort_order=EXCLUDED.sort_order
+   RETURNING id INTO rid;
+ ELSIF p_kind='service' THEN
+   INSERT INTO public.services(category_id,slug,name,description,machine_class,estimated_duration_mins,warranty_days,is_active,service_policy,supported_brands)
+   VALUES((p->>'categoryId')::uuid,p->>'slug',p->>'name',p->>'description',p->>'machineClass',(p->>'minutes')::int,
+    (p->>'warrantyDays')::int,(p->>'active')::boolean,p->'policy',ARRAY(SELECT jsonb_array_elements_text(p->'brands')))
+   ON CONFLICT(slug) DO UPDATE SET category_id=EXCLUDED.category_id,name=EXCLUDED.name,description=EXCLUDED.description,
+    machine_class=EXCLUDED.machine_class,estimated_duration_mins=EXCLUDED.estimated_duration_mins,warranty_days=EXCLUDED.warranty_days,
+    is_active=EXCLUDED.is_active,service_policy=EXCLUDED.service_policy,supported_brands=EXCLUDED.supported_brands RETURNING id INTO rid;
+ ELSIF p_kind='price' THEN
+   IF (p->>'until')::timestamptz<=(p->>'from')::timestamptz THEN RAISE invalid_parameter_value; END IF;
+   INSERT INTO public.service_price_rules(service_id,category_id,pin_prefix,city,machine_class,inspection_fee_minor,base_service_charge_minor,gst_rate_bps,
+     priority,effective_from,effective_until)
+   VALUES((p->>'serviceId')::uuid,(p->>'categoryId')::uuid,p->>'pinPrefix',p->>'city',p->>'machineClass',(p->>'visitMinor')::bigint,
+    (p->>'baseMinor')::bigint,(p->>'taxBps')::int,(p->>'priority')::int,(p->>'from')::timestamptz,(p->>'until')::timestamptz) RETURNING id INTO rid;
+ ELSIF p_kind='pin' THEN
+   INSERT INTO public.service_pin_rules(service_id,pin_code,enabled) VALUES((p->>'serviceId')::uuid,p->>'pin',(p->>'enabled')::boolean)
+   ON CONFLICT(service_id,pin_code) DO UPDATE SET enabled=EXCLUDED.enabled RETURNING service_id INTO rid;
+ ELSIF p_kind='technician' THEN
+   source:=(p->>'userId')::uuid;
+   IF NOT public.identity_has_permission(source,'bookings.accept') OR NOT EXISTS(SELECT 1 FROM public.verification_requests v
+    WHERE v.applicant_user_id=source AND v.partner_type='technician' AND v.status='approved') THEN
+     RAISE EXCEPTION 'Technician onboarding approval is required.' USING ERRCODE='TP409';
+   END IF;
+   IF p->>'organizationId' IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.organizations o
+     JOIN public.organization_members m ON m.organization_id=o.id AND m.user_id=source AND m.status='active'
+     WHERE o.id=(p->>'organizationId')::uuid AND o.org_type='service_business' AND o.verification_status='approved') THEN
+     RAISE EXCEPTION 'The technician must be an active member of the approved service business.' USING ERRCODE='TP409'; END IF;
+   INSERT INTO public.technicians(user_id,display_name,bio,experience_years,verification_status,is_active,organization_id,languages,daily_capacity)
+   VALUES(source,p->>'displayName',p->>'bio',(p->>'years')::int,'approved',(p->>'active')::boolean,(p->>'organizationId')::uuid,
+    ARRAY(SELECT jsonb_array_elements_text(p->'languages')),(p->>'capacity')::int)
+   ON CONFLICT(user_id) DO UPDATE SET display_name=EXCLUDED.display_name,bio=EXCLUDED.bio,experience_years=EXCLUDED.experience_years,
+    verification_status=EXCLUDED.verification_status,is_active=EXCLUDED.is_active,organization_id=EXCLUDED.organization_id,
+    languages=EXCLUDED.languages,daily_capacity=EXCLUDED.daily_capacity RETURNING id INTO rid;
+ ELSIF p_kind IN ('coverage','skill') THEN
+   tech:=(p->>'technicianId')::uuid;
+   PERFORM 1 FROM public.technicians WHERE id=tech AND verification_status='approved' FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF p_kind='coverage' THEN
+     INSERT INTO public.technician_service_areas(technician_id,pin_code,city,is_active)
+     VALUES(tech,p->>'pin',p->>'city',(p->>'active')::boolean)
+     ON CONFLICT(technician_id,pin_code) DO UPDATE SET city=EXCLUDED.city,is_active=EXCLUDED.is_active RETURNING id INTO rid;
+   ELSE
+     INSERT INTO public.technician_skills(technician_id,service_category_id,brand_name,proficiency,approved)
+     VALUES(tech,(p->>'categoryId')::uuid,lower(p->>'brand'),p->>'proficiency',(p->>'approved')::boolean)
+     ON CONFLICT(technician_id,service_category_id,brand_name) DO UPDATE SET proficiency=EXCLUDED.proficiency,approved=EXCLUDED.approved
+     RETURNING technician_id INTO rid;
+   END IF;
+ ELSIF p_kind='part' THEN
+   source:=(p->>'offerId')::uuid;
+   SELECT v.title INTO label FROM public.vendor_offers o JOIN public.inventories i ON i.id=(p->>'inventoryId')::uuid AND i.sku_id=o.sku_id
+    JOIN public.product_variants v ON v.id=o.variant_id WHERE o.id=source;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   INSERT INTO public.service_parts(sku,name,machine_class,unit_price_minor)
+   SELECT 'approved-'||source::text,label,p->>'machineClass',unit_price_minor FROM public.vendor_offers WHERE id=source
+   ON CONFLICT(sku) DO UPDATE SET name=EXCLUDED.name RETURNING id INTO tech;
+   INSERT INTO public.service_compatible_stock(service_part_id,inventory_id,offer_id,product_id,brand,machine_class,active)
+    VALUES(tech,(p->>'inventoryId')::uuid,source,(p->>'productId')::uuid,p->>'brand',p->>'machineClass',(p->>'active')::boolean) RETURNING id INTO rid;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'service.configuration.'||p_kind,'service_configuration',rid,p_request);
+ RETURN jsonb_build_object('id',rid);
+END $$;
+
+CREATE FUNCTION public.service_booking_view(p_actor uuid,p_id uuid,p_view text)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; latest public.service_appointments; t public.technicians; is_field boolean:=p_view='technician';
+ show_address boolean; public_name text;
+BEGIN
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_id AND pricing_snapshot IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO latest FROM public.service_appointments WHERE booking_id=b.id ORDER BY created_at DESC,id DESC LIMIT 1;
+ SELECT * INTO t FROM public.technicians WHERE id=latest.technician_id;
+ IF p_view='customer' AND b.customer_id<>p_actor THEN RETURN NULL; END IF;
+ IF is_field AND (NOT public.service_can_work(p_actor,latest.technician_id) OR latest.status IN ('hold','expired','cancelled','replaced')) THEN RETURN NULL; END IF;
+ IF p_view='admin' AND NOT public.identity_has_permission(p_actor,'service.operations') THEN RETURN NULL; END IF;
+ IF p_view NOT IN ('customer','technician','admin') THEN RETURN NULL; END IF;
+ show_address:=NOT is_field OR (latest.status IN ('scheduled','in_progress') AND b.status NOT IN ('disputed','cancelled','exception'));
+ public_name:=CASE WHEN latest.status IN ('scheduled','in_progress','completed') THEN t.display_name END;
+ IF is_field AND latest.status='offered' THEN
+  RETURN jsonb_build_object('id',b.id,'reference',b.booking_number,'status',b.status,'machineBrand',b.machine_brand,
+    'machineModel',b.machine_model,'machineClass',b.machine_class,'issue',b.issue_summary,'pin',b.service_pin_code,
+    'serviceName',(SELECT name FROM public.services WHERE id=b.service_id),'start',latest.starts_at,'end',latest.ends_at,
+    'appointmentStatus',latest.status,'expiresAt',latest.expires_at,'policy','{}'::jsonb,'history','[]'::jsonb,
+    'visits','[]'::jsonb,'inspections','[]'::jsonb,'quotes','[]'::jsonb,'payments','[]'::jsonb,'address',NULL);
+ END IF;
+ RETURN jsonb_build_object('id',b.id,'reference',b.booking_number,'status',b.status,'machineBrand',b.machine_brand,'machineModel',b.machine_model,
+  'machineClass',b.machine_class,'machineId',b.machine_id,'issue',b.issue_summary,'pin',b.service_pin_code,'serviceId',b.service_id,
+  'serviceName',(SELECT name FROM public.services WHERE id=b.service_id),'address',CASE WHEN show_address THEN b.address_snapshot END,
+  'start',b.scheduled_start_at,'end',b.scheduled_end_at,'technician',public_name,'policy',b.policy_snapshot,
+  'operationalReason',b.operational_reason,'appointmentStatus',latest.status,'expiresAt',latest.expires_at,
+  'authorizedMinor',b.total_authorized_minor::text,'pricing',b.pricing_snapshot,
+  'history',COALESCE((SELECT jsonb_agg(to_jsonb(h)) FROM (SELECT to_status AS status,created_at FROM public.booking_status_history
+    WHERE booking_id=b.id ORDER BY created_at DESC,id DESC LIMIT 50) h),'[]'),
+  'visits',COALESCE((SELECT jsonb_agg(to_jsonb(v)) FROM (SELECT starts_at,ends_at,status FROM public.service_appointments
+    WHERE booking_id=b.id ORDER BY created_at DESC,id DESC LIMIT 20) v),'[]'),
+  'inspections',COALESCE((SELECT jsonb_agg(to_jsonb(i)) FROM (SELECT diagnosis_summary,findings,created_at FROM public.inspection_reports
+     WHERE booking_id=b.id ORDER BY created_at DESC,id DESC LIMIT 12) i),'[]'),
+  'quotes',COALESCE((SELECT jsonb_agg(to_jsonb(q)||jsonb_build_object('snapshot',CASE WHEN is_field OR p_view='admin' THEN q.snapshot
+    ELSE jsonb_set(q.snapshot,'{lines}',COALESCE((SELECT jsonb_agg(l-'part'||CASE WHEN l->'part'='null' THEN '{}'::jsonb
+       ELSE jsonb_build_object('part',jsonb_build_object('name',l#>>'{part,name}')) END) FROM jsonb_array_elements(q.snapshot->'lines') l),'[]')) END))
+    FROM (SELECT id,version,expires_at,status,snapshot,response_message FROM public.service_quotes
+      WHERE booking_id=b.id AND version IS NOT NULL ORDER BY version DESC LIMIT 10) q),'[]'),
+  'payments',CASE WHEN is_field THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(to_jsonb(p)) FROM (
+     SELECT pay.id,purpose.purpose,purpose.charge_state,purpose.expires_at,pay.status,pay.amount_minor::text AS "amountMinor",
+      pay.refunded_minor::text AS "refundedMinor",pay.provider_order_id AS "providerOrderId",pay.intent_state AS "intentState"
+     FROM public.service_payment_purposes purpose JOIN public.payments pay ON pay.id=purpose.payment_id
+      WHERE purpose.booking_id=b.id ORDER BY purpose.created_at DESC LIMIT 15) p),'[]') END,
+  'work',(SELECT jsonb_build_object('status',work.status,'completion',work.completion,'completedAt',work.completed_at)
+    FROM public.service_work_orders work WHERE work.booking_id=b.id),
+  'warranty',(SELECT jsonb_build_object('id',w.id,'code',w.warranty_code,'status',w.status,'expiresAt',w.expires_at,
+    'claim',(SELECT jsonb_build_object('id',claim.id,'status',claim.status,'bookingId',claim.rework_booking_id,'note',claim.decision_note)
+      FROM public.service_warranty_claims claim WHERE claim.warranty_id=w.id ORDER BY claim.created_at DESC LIMIT 1)) FROM public.service_warranties w WHERE w.booking_id=b.id)
+ );
+END $$;
+
+REVOKE ALL ON FUNCTION public.service_save_machine(uuid,uuid,jsonb),public.service_save_calendar(uuid,jsonb,text),
+ public.service_warranty_action(uuid,uuid,uuid,jsonb,text),public.service_close_warranty_rework(),public.service_customer_feedback(uuid,uuid,uuid,jsonb,text),
+ public.service_configure(uuid,text,jsonb,text),public.service_booking_view(uuid,uuid,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.service_machines,public.service_appointments,public.technician_availability,public.service_calendar_blocks,
+   public.technicians,public.service_bookings,public.service_warranty_claims,public.service_warranties,public.service_compatible_stock,
+   public.service_parts,public.service_payment_purposes,public.service_price_rules,public.technician_service_areas TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.service_save_machine(uuid,uuid,jsonb),public.service_save_calendar(uuid,jsonb,text),
+   public.service_warranty_action(uuid,uuid,uuid,jsonb,text),public.service_customer_feedback(uuid,uuid,uuid,jsonb,text),
+   public.service_configure(uuid,text,jsonb,text),public.service_booking_view(uuid,uuid,text),
+   public.service_can_work(uuid,uuid),public.service_part_stock(uuid,uuid,uuid) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0029_service_operations_and_read_models.sql
+
+-- >>> BEGIN MIGRATION: 0030_service_finance_and_recovery.sql
+ALTER TABLE public.commission_rules ADD COLUMN service_category_id uuid REFERENCES public.service_categories(id),
+ ADD COLUMN service_technician_id uuid REFERENCES public.technicians(id),
+ ADD COLUMN service_business_id uuid REFERENCES public.organizations(id),
+ ADD COLUMN service_terms jsonb;
+ALTER TABLE public.service_work_orders ADD COLUMN commission_snapshot jsonb;
+CREATE TABLE public.service_settlement_details (
+ settlement_id uuid PRIMARY KEY REFERENCES public.settlements(id),booking_id uuid NOT NULL UNIQUE REFERENCES public.service_bookings(id),
+ technician_id uuid NOT NULL REFERENCES public.technicians(id),prepared_by uuid NOT NULL REFERENCES public.profiles(id),
+ approved_by uuid REFERENCES public.profiles(id),approved_at timestamptz,terms jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK (prepared_by IS DISTINCT FROM approved_by)
+);
+ALTER TABLE public.service_settlement_details ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_settlement_details FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.service_set_commission(p_actor uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rid uuid;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.finance') THEN RAISE insufficient_privilege; END IF;
+ IF (p->>'until')::timestamptz<=(p->>'from')::timestamptz THEN RAISE invalid_parameter_value; END IF;
+ INSERT INTO public.commission_rules(domain,service_category_id,service_technician_id,service_business_id,rate_bps,flat_fee_minor,
+   effective_from,effective_until,service_terms)
+ VALUES('service',(p->>'categoryId')::uuid,(p->>'technicianId')::uuid,(p->>'organizationId')::uuid,(p->>'rateBps')::int,
+   (p->>'flatMinor')::bigint,(p->>'from')::timestamptz,(p->>'until')::timestamptz,
+   jsonb_build_object('taxBps',(p->>'taxBps')::int,'holdDays',(p->>'holdDays')::int,'excludeParts',(p->>'excludeParts')::boolean))
+ RETURNING id INTO rid;
+ PERFORM public.identity_audit(p_actor,'service.commission.configured','commission_rule',rid,p_request);
+ RETURN jsonb_build_object('id',rid);
+END $$;
+
+CREATE FUNCTION public.service_freeze_commission() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ SELECT jsonb_build_object('id',c.id,'rateBps',c.rate_bps,'flatMinor',c.flat_fee_minor::text,'terms',c.service_terms)
+ INTO NEW.commission_snapshot FROM public.service_bookings b JOIN public.services s ON s.id=b.service_id
+ JOIN public.technicians t ON t.id=NEW.technician_id JOIN public.commission_rules c ON c.domain='service' AND c.is_active
+ WHERE b.id=NEW.booking_id AND c.service_terms IS NOT NULL AND c.effective_from<=now()
+  AND (c.effective_until IS NULL OR c.effective_until>now())
+  AND (c.service_category_id IS NULL OR c.service_category_id=s.category_id)
+  AND (c.service_technician_id IS NULL OR c.service_technician_id=t.id)
+  AND (c.service_business_id IS NULL OR c.service_business_id=t.organization_id)
+ ORDER BY (c.service_technician_id IS NOT NULL) DESC,(c.service_business_id IS NOT NULL) DESC,
+  (c.service_category_id IS NOT NULL) DESC,c.effective_from DESC,c.id DESC LIMIT 1;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_freeze_commission BEFORE INSERT ON public.service_work_orders
+ FOR EACH ROW EXECUTE FUNCTION public.service_freeze_commission();
+
+CREATE FUNCTION public.service_prepare_settlement(p_actor uuid,p_booking uuid,p_reason text,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b public.service_bookings; work public.service_work_orders; t public.technicians; snapshot jsonb; source uuid; destination uuid;
+ journal uuid; gross bigint; refunds bigint; parts bigint; base bigint; fee bigint; tax bigint; payable bigint;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO work FROM public.service_work_orders WHERE booking_id=b.id;
+ SELECT settlement_id INTO destination FROM public.service_settlement_details WHERE booking_id=b.id;
+ IF FOUND THEN RETURN jsonb_build_object('id',destination); END IF;
+ snapshot:=work.commission_snapshot;
+ IF b.status<>'completed' OR work.status IS DISTINCT FROM 'completed' OR snapshot IS NULL
+  OR work.completed_at+make_interval(days=>(snapshot#>>'{terms,holdDays}')::int)>now()
+  OR EXISTS(SELECT 1 FROM public.disputes d WHERE d.entity_type='service_booking' AND d.entity_id=b.id AND d.status IN ('open','investigating'))
+  OR EXISTS(SELECT 1 FROM public.service_warranty_claims claim JOIN public.service_warranties w ON w.id=claim.warranty_id
+    WHERE w.booking_id=b.id AND claim.status IN ('requested','approved','scheduled'))
+  OR EXISTS(SELECT 1 FROM public.service_payment_purposes l WHERE l.booking_id=b.id AND l.charge_state IN ('pending','reconciliation'))
+  OR EXISTS(SELECT 1 FROM public.payments p JOIN public.refunds r ON r.payment_id=p.id
+    WHERE p.source_domain='service_booking' AND p.source_id=b.id AND r.status IN ('initiated','processing','failed')) THEN
+   RAISE EXCEPTION 'Payment, work, warranty, refunds or commission policy still require review.' USING ERRCODE='TP409';
+ END IF;
+ SELECT * INTO t FROM public.technicians WHERE id=work.technician_id;
+ IF p_actor IN (b.customer_id,t.user_id) OR EXISTS(SELECT 1 FROM public.organization_members m
+   WHERE m.organization_id=t.organization_id AND m.user_id=p_actor AND m.status='active') THEN RAISE insufficient_privilege; END IF;
+ SELECT COALESCE(SUM(p.amount_minor),0),COALESCE(SUM(p.refunded_minor),0) INTO gross,refunds FROM public.service_payment_purposes l
+ JOIN public.payments p ON p.id=l.payment_id WHERE l.booking_id=b.id AND l.charge_state='applied';
+ gross:=gross-refunds;
+ SELECT COALESCE((SELECT parts_total_minor FROM public.service_quotes WHERE id=work.quote_id),0) INTO parts;
+ base:=GREATEST(0,gross-CASE WHEN (snapshot#>>'{terms,excludeParts}')::boolean THEN parts ELSE 0 END);
+ fee:=CASE WHEN base>0 THEN round(base::numeric*(snapshot->>'rateBps')::int/10000)::bigint+(snapshot->>'flatMinor')::bigint ELSE 0 END;
+ tax:=round(fee::numeric*(snapshot#>>'{terms,taxBps}')::int/10000)::bigint;
+ payable:=gross-fee-tax;
+ IF payable<0 THEN RAISE EXCEPTION 'Commission and tax exceed collected service proceeds.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.commissions(rule_id,source_type,source_id,gross_amount_minor,commission_minor,tax_on_commission_minor,net_partner_minor)
+ VALUES((snapshot->>'id')::uuid,'service_booking',b.id,gross,fee,tax,payable) RETURNING id INTO source;
+ IF gross>0 THEN
+  INSERT INTO public.commerce_ledger_transactions(kind,reference_id) VALUES('commission',source) RETURNING id INTO journal;
+  INSERT INTO public.financial_ledger_entries(entry_group_id,account_type,direction,amount_minor,reference_type,reference_id,description,owner_user_id,owner_organization_id)
+  SELECT journal,m.account,m.direction,m.amount,'service.commission',source,'Service earnings allocation',t.user_id,t.organization_id
+  FROM (VALUES('customer_receivable','debit',gross),('technician_payable','credit',payable),('platform_commission','credit',fee),('tax_payable','credit',tax))
+   m(account,direction,amount) WHERE m.amount>0;
+ END IF;
+ INSERT INTO public.settlements(partner_type,partner_organization_id,partner_user_id,gross_minor,deductions_minor,net_payout_minor)
+  VALUES('technician',t.organization_id,t.user_id,gross,fee+tax,payable) RETURNING id INTO destination;
+ INSERT INTO public.settlement_items(settlement_id,commission_id,amount_minor) VALUES(destination,source,payable);
+ INSERT INTO public.service_settlement_details(settlement_id,booking_id,technician_id,prepared_by,terms)
+ VALUES(destination,b.id,t.id,p_actor,snapshot||jsonb_build_object('baseMinor',base::text,'partsMinor',parts::text,'refundMinor',refunds::text));
+ PERFORM public.identity_audit(p_actor,'service.settlement.prepared','settlement',destination,p_request,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',destination,'payableMinor',payable::text);
+END $$;
+
+CREATE FUNCTION public.service_approve_settlement(p_actor uuid,p_settlement uuid,p_reason text,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE details public.service_settlement_details; s public.settlements;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO details FROM public.service_settlement_details WHERE settlement_id=p_settlement FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF details.prepared_by=p_actor OR EXISTS(SELECT 1 FROM public.service_bookings b CROSS JOIN public.settlements payout
+   WHERE b.id=details.booking_id AND payout.id=p_settlement AND p_actor IN (b.customer_id,payout.partner_user_id))
+   OR EXISTS(SELECT 1 FROM public.settlements payout JOIN public.organization_members m ON m.organization_id=payout.partner_organization_id
+      WHERE payout.id=p_settlement AND m.user_id=p_actor AND m.status='active') THEN RAISE insufficient_privilege; END IF;
+ IF EXISTS(SELECT 1 FROM public.disputes d WHERE d.entity_type='service_booking' AND d.entity_id=details.booking_id AND d.status IN ('open','investigating'))
+   OR EXISTS(SELECT 1 FROM public.payments p JOIN public.refunds r ON r.payment_id=p.id WHERE p.source_domain='service_booking'
+    AND p.source_id=details.booking_id AND (r.status IN ('initiated','processing','failed')
+      OR (r.status='processed' AND r.processed_at>details.created_at))) THEN
+  RAISE EXCEPTION 'A financial or service exception requires the statement to be reviewed.' USING ERRCODE='TP409';
+ END IF;
+ UPDATE public.settlements SET status='approved' WHERE id=p_settlement AND status='pending' RETURNING * INTO s;
+ IF FOUND THEN
+   UPDATE public.service_settlement_details SET approved_by=p_actor,approved_at=now() WHERE settlement_id=p_settlement;
+   PERFORM public.identity_audit(p_actor,'service.settlement.approved','settlement',p_settlement,p_request,jsonb_build_object('reason',p_reason));
+   PERFORM public.service_notify(details.booking_id,s.partner_user_id,'service.settlement.approved','Technician earnings approved','Open the technician workspace to review the settlement statement.',true);
+ END IF;
+ RETURN jsonb_build_object('id',p_settlement,'status',(SELECT status FROM public.settlements WHERE id=p_settlement));
+END $$;
+
+CREATE FUNCTION public.service_resolve_dispute(p_actor uuid,p_id uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE d public.disputes; b public.service_bookings; prior text; next_state text; target uuid; amount bigint;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO d FROM public.disputes WHERE id=p_id AND entity_type='service_booking';
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO b FROM public.service_bookings WHERE id=d.entity_id FOR UPDATE;
+ SELECT * INTO d FROM public.disputes WHERE id=p_id FOR UPDATE;
+ SELECT prior_status INTO prior FROM public.service_dispute_context WHERE dispute_id=p_id;
+ IF d.status NOT IN ('open','investigating') OR prior IS NULL THEN RAISE EXCEPTION 'The case has already been resolved.' USING ERRCODE='TP409'; END IF;
+ CASE p->>'action'
+  WHEN 'investigate' THEN next_state:='investigating';
+  WHEN 'resolve' THEN
+   IF EXISTS(SELECT 1 FROM public.refunds WHERE commerce_key='service-dispute:'||d.id AND status IN ('initiated','processing')) THEN
+    RAISE EXCEPTION 'Wait for the outstanding refund decision before closing this case.' USING ERRCODE='TP409'; END IF;
+   next_state:='resolved_no_refund';PERFORM public.service_set_state(b.id,prior,p_actor,p->>'reason');
+   UPDATE public.settlements payout SET status=CASE WHEN details.approved_at IS NOT NULL THEN 'approved' ELSE 'pending' END
+    FROM public.service_settlement_details details WHERE details.booking_id=b.id AND payout.id=details.settlement_id AND payout.status='on_hold'
+    AND NOT EXISTS(SELECT 1 FROM public.refunds r JOIN public.payments p ON p.id=r.payment_id WHERE p.source_domain='service_booking' AND p.source_id=b.id
+      AND (r.status IN ('initiated','processing','failed') OR (r.status='processed' AND r.processed_at>details.created_at)));
+  WHEN 'refund' THEN
+   IF NOT public.identity_has_permission(p_actor,'service.finance') THEN RAISE insufficient_privilege; END IF;
+   SELECT l.payment_id INTO target FROM public.service_payment_purposes l WHERE l.booking_id=b.id AND l.payment_id=(p->>'paymentId')::uuid
+    AND l.charge_state='applied';
+   amount:=(p->>'refundMinor')::bigint;
+   IF target IS NULL OR amount<=0 THEN RAISE invalid_parameter_value; END IF;
+   PERFORM public.commerce_open_refund(target,'service-dispute:'||d.id,amount,p->>'reason',p_actor,NULL,NULL);
+   next_state:='investigating';
+  ELSE RAISE invalid_parameter_value;
+ END CASE;
+ UPDATE public.disputes SET status=next_state,resolution_notes=p->>'reason',
+  resolved_by=CASE WHEN next_state='resolved_no_refund' THEN p_actor END,resolved_at=CASE WHEN next_state='resolved_no_refund' THEN now() END WHERE id=d.id;
+ PERFORM public.identity_audit(p_actor,'service.dispute.'||(p->>'action'),'dispute',d.id,p_request);
+ PERFORM public.service_notify(b.id,b.customer_id,'service.dispute.updated','Service case updated','Open your booking for the latest case status.');
+ RETURN jsonb_build_object('id',d.id,'status',next_state);
+END $$;
+
+CREATE FUNCTION public.service_recover_expiry() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT pg_try_advisory_xact_lock(72005305) THEN RETURN; END IF;
+ INSERT INTO public.background_jobs(job_type,payload)
+ SELECT 'service.expire_appointment',jsonb_build_object('appointmentId',a.id) FROM public.service_appointments a
+ WHERE a.status IN ('hold','offered') AND a.expires_at<=now() AND NOT EXISTS(
+  SELECT 1 FROM public.background_jobs j WHERE j.job_type='service.expire_appointment' AND j.status IN ('queued','running','retry')
+  AND j.payload->>'appointmentId'=a.id::text) ORDER BY a.expires_at,a.id LIMIT 25;
+ INSERT INTO public.background_jobs(job_type,payload)
+ SELECT 'service.expire_quote_payment',jsonb_build_object('quoteId',p.quote_id) FROM public.service_payment_purposes p
+ WHERE p.purpose='repair' AND p.charge_state='pending' AND p.expires_at<=now() AND NOT EXISTS(
+  SELECT 1 FROM public.background_jobs j WHERE j.job_type='service.expire_quote_payment' AND j.status IN ('queued','running','retry')
+  AND j.payload->>'quoteId'=p.quote_id::text) ORDER BY p.expires_at,p.quote_id LIMIT 25;
+END $$;
+
+REVOKE ALL ON FUNCTION public.service_set_commission(uuid,jsonb,text),public.service_freeze_commission(),
+ public.service_prepare_settlement(uuid,uuid,text,text),public.service_approve_settlement(uuid,uuid,text,text),
+ public.service_resolve_dispute(uuid,uuid,jsonb,text),public.service_recover_expiry() FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.service_set_commission(uuid,jsonb,text),public.service_prepare_settlement(uuid,uuid,text,text),
+   public.service_approve_settlement(uuid,uuid,text,text),public.service_resolve_dispute(uuid,uuid,jsonb,text) TO tailorpath_api;
+  GRANT SELECT ON public.service_settlement_details,public.settlements,public.disputes TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.service_recover_expiry() TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0030_service_finance_and_recovery.sql
+
+-- >>> BEGIN MIGRATION: 0031_service_private_reports.sql
+CREATE TABLE public.service_documents (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),booking_id uuid NOT NULL UNIQUE REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','ready')),snapshot jsonb NOT NULL,
+ storage_path text GENERATED ALWAYS AS ('service/'||booking_id::text||'/'||id::text||'.pdf') STORED,
+ created_at timestamptz NOT NULL DEFAULT now(),ready_at timestamptz
+);
+ALTER TABLE public.service_documents ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_documents FROM PUBLIC,anon,authenticated;
+CREATE TRIGGER trg_service_documents_immutable BEFORE UPDATE OR DELETE ON public.service_documents
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_lock_issued_document();
+
+CREATE FUNCTION public.service_queue_report() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE work public.service_work_orders; dossier jsonb; doc uuid;
+BEGIN
+ IF NEW.status<>'completed' OR OLD.status='completed' OR NEW.pricing_snapshot IS NULL THEN RETURN NEW; END IF;
+ SELECT * INTO work FROM public.service_work_orders WHERE booking_id=NEW.id AND status='completed';
+ IF NOT FOUND THEN RETURN NEW; END IF;
+ dossier:=jsonb_build_object(
+  'reference',NEW.booking_number,'date',NEW.completed_at,'machineBrand',NEW.machine_brand,'machineModel',NEW.machine_model,
+  'serviceName',(SELECT name FROM public.services WHERE id=NEW.service_id),
+  'technician',(SELECT display_name FROM public.technicians WHERE id=work.technician_id),'outcome',work.completion->>'outcome',
+  'notes',work.completion->>'notes','reportedIssue',NEW.issue_summary,
+  'findings',COALESCE((SELECT jsonb_agg(diagnosis_summary ORDER BY created_at,id) FROM public.inspection_reports WHERE booking_id=NEW.id),'[]'),
+  'quote',(SELECT q.snapshot-'lines'||jsonb_build_object('lines',(SELECT jsonb_agg(l-'part') FROM jsonb_array_elements(q.snapshot->'lines') l))
+    FROM public.service_quotes q WHERE q.id=work.quote_id),
+  'payments',COALESCE((SELECT jsonb_agg(jsonb_build_object('purpose',l.purpose,'status',p.status,'reference',p.payment_number,
+    'paidMinor',p.amount_minor::text,'refundedMinor',p.refunded_minor::text) ORDER BY l.created_at,l.payment_id)
+    FROM public.service_payment_purposes l JOIN public.payments p ON p.id=l.payment_id WHERE l.booking_id=NEW.id AND l.charge_state='applied'),'[]'),
+  'warranty',(SELECT jsonb_build_object('code',w.warranty_code,'expires',w.expires_at,'coverage',w.coverage_summary)
+    FROM public.service_warranties w WHERE w.booking_id=NEW.id)
+ );
+ INSERT INTO public.service_documents(booking_id,snapshot) VALUES(NEW.id,dossier) ON CONFLICT(booking_id) DO NOTHING RETURNING id INTO doc;
+ IF doc IS NOT NULL THEN INSERT INTO public.background_jobs(job_type,payload) VALUES('service.publish_report',jsonb_build_object('documentId',doc)); END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_queue_report AFTER UPDATE OF status ON public.service_bookings FOR EACH ROW EXECUTE FUNCTION public.service_queue_report();
+
+CREATE FUNCTION public.service_report_job(p_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT snapshot||jsonb_build_object('path',storage_path) FROM public.service_documents WHERE id=p_id AND status='queued'
+$$;
+
+CREATE FUNCTION public.service_report_published(p_id uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ UPDATE public.service_documents SET status='ready',ready_at=now() WHERE id=p_id AND status='queued'
+$$;
+REVOKE ALL ON FUNCTION public.service_queue_report(),public.service_report_job(uuid),public.service_report_published(uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN GRANT SELECT ON public.service_documents TO tailorpath_api; END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.service_report_job(uuid),public.service_report_published(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+
+CREATE TABLE public.service_evidence (
+ id uuid PRIMARY KEY,booking_id uuid NOT NULL REFERENCES public.service_bookings(id) ON DELETE RESTRICT,
+ created_by uuid NOT NULL REFERENCES public.profiles(id),kind text NOT NULL CHECK(kind IN ('issue','inspection','completion','dispute')),
+ content_type text NOT NULL CHECK(content_type IN ('image/jpeg','image/png')),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ path text GENERATED ALWAYS AS (booking_id::text||'/'||id::text) STORED
+);
+CREATE INDEX service_evidence_booking ON public.service_evidence(booking_id,id);
+ALTER TABLE public.service_evidence ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.service_evidence FROM PUBLIC,anon,authenticated;
+CREATE FUNCTION public.service_record_evidence(p_actor uuid,p_booking uuid,p_id uuid,p_kind text,p_type text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE customer uuid; actor_allowed boolean;
+BEGIN
+ SELECT customer_id INTO customer FROM public.service_bookings WHERE id=p_booking AND pricing_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ actor_allowed:=(customer=p_actor AND p_kind IN ('issue','dispute')) OR
+  (p_kind IN ('inspection','completion') AND EXISTS(SELECT 1 FROM public.service_appointments a
+    WHERE a.booking_id=p_booking AND a.status='in_progress' AND public.service_can_work(p_actor,a.technician_id)));
+ IF NOT actor_allowed THEN RETURN NULL; END IF;
+ IF (SELECT count(*) FROM public.service_evidence WHERE booking_id=p_booking AND kind=p_kind)>=10 THEN
+   RAISE EXCEPTION 'This evidence category already has ten photos.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.service_evidence(id,booking_id,created_by,kind,content_type) VALUES(p_id,p_booking,p_actor,p_kind,p_type);
+ PERFORM public.identity_audit(p_actor,'service.evidence.uploaded','service_booking',p_booking,p_request,jsonb_build_object('evidenceId',p_id));
+ RETURN jsonb_build_object('id',p_id);
+END $$;
+REVOKE ALL ON FUNCTION public.service_record_evidence(uuid,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.service_evidence TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.service_record_evidence(uuid,uuid,uuid,text,text,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0031_service_private_reports.sql
+
+-- >>> BEGIN MIGRATION: 0032_service_support_and_metrics.sql
+CREATE INDEX service_support_booking_idx ON public.support_tickets(related_entity_id,id) WHERE related_entity_type='service_booking';
+CREATE INDEX service_ticket_messages_idx ON public.ticket_messages(ticket_id,created_at,id);
+CREATE INDEX service_booking_metrics_idx ON public.service_bookings(created_at,id) WHERE pricing_snapshot IS NOT NULL;
+
+CREATE FUNCTION public.service_close_refunded_dispute() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE dispute_id uuid; booking_id uuid;
+BEGIN
+ IF NEW.status<>'processed' OR OLD.status='processed' OR NEW.commerce_key IS NULL OR
+  NEW.commerce_key !~ '^service-dispute:[0-9a-f-]{36}$' THEN RETURN NEW; END IF;
+ dispute_id:=split_part(NEW.commerce_key,':',2)::uuid;
+ UPDATE public.disputes SET status='resolved_refund',resolved_at=now(),resolved_by=NEW.initiated_by
+  WHERE id=dispute_id AND entity_type='service_booking' AND status='investigating' RETURNING entity_id INTO booking_id;
+ IF booking_id IS NOT NULL THEN
+  PERFORM public.service_notify(booking_id,(SELECT customer_id FROM public.service_bookings WHERE id=booking_id),
+   'service.dispute.refunded','Service case refund completed','Open your booking to review the outcome.');
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_service_close_refunded_dispute AFTER UPDATE OF status ON public.refunds
+ FOR EACH ROW EXECUTE FUNCTION public.service_close_refunded_dispute();
+
+CREATE FUNCTION public.service_create_ticket(p_actor uuid,p_booking uuid,p_key uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE ticket uuid; saved jsonb; scope text:='service.ticket.create'; priority text;
+BEGIN
+ saved:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('bookingId',p_booking));
+ IF saved IS NOT NULL THEN RETURN saved; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.service_bookings WHERE id=p_booking AND customer_id=p_actor AND pricing_snapshot IS NOT NULL) THEN
+   RETURN NULL;
+ END IF;
+ priority:=CASE p->>'category' WHEN 'safety' THEN 'urgent' WHEN 'conduct' THEN 'high' WHEN 'damage' THEN 'high' ELSE 'normal' END;
+ INSERT INTO public.support_tickets(user_id,category,subject,priority,related_entity_type,related_entity_id)
+ VALUES(p_actor,'service.'||(p->>'category'),p->>'subject',priority,'service_booking',p_booking) RETURNING id INTO ticket;
+ INSERT INTO public.ticket_messages(ticket_id,sender_user_id,body) VALUES(ticket,p_actor,p->>'message');
+ PERFORM public.identity_audit(p_actor,'service.support.opened','support_ticket',ticket,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',ticket));
+END $$;
+
+CREATE FUNCTION public.service_reply_ticket(p_actor uuid,p_ticket uuid,p_key uuid,p jsonb,p_operator boolean,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE ticket public.support_tickets; message uuid; saved jsonb; scope text:='service.ticket.reply'; closing boolean:=COALESCE((p->>'resolve')::boolean,false);
+BEGIN
+ IF p_operator AND NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+ IF closing AND NOT p_operator THEN RAISE insufficient_privilege; END IF;
+ saved:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('ticketId',p_ticket));
+ IF saved IS NOT NULL THEN RETURN saved; END IF;
+ SELECT * INTO ticket FROM public.support_tickets WHERE id=p_ticket AND related_entity_type='service_booking'
+   AND (p_operator OR user_id=p_actor) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF ticket.status IN ('closed','resolved') THEN RAISE EXCEPTION 'This service ticket is resolved.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.ticket_messages(ticket_id,sender_user_id,body) VALUES(ticket.id,p_actor,p->>'message') RETURNING id INTO message;
+ UPDATE public.support_tickets SET status=CASE WHEN closing THEN 'resolved' WHEN p_operator THEN 'waiting_customer' ELSE 'open' END
+  WHERE id=p_ticket;
+ IF p_operator THEN
+  PERFORM public.service_notify(ticket.related_entity_id,ticket.user_id,'service.support.updated','Service support replied','Open the booking to read the support response.');
+ END IF;
+ PERFORM public.identity_audit(p_actor,CASE WHEN closing THEN 'service.support.resolved' ELSE 'service.support.replied' END,
+   'support_ticket',ticket.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',message));
+END $$;
+
+CREATE FUNCTION public.service_metrics(p_actor uuid,p_from date,p_to date) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE report jsonb; begin_at timestamptz; end_at timestamptz;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'service.operations') THEN RAISE insufficient_privilege; END IF;
+ IF p_to<p_from OR p_to-p_from>93 THEN RAISE EXCEPTION 'Select a reporting window of up to 94 days.' USING ERRCODE='22023'; END IF;
+ begin_at:=p_from::timestamp AT TIME ZONE 'Asia/Kolkata';
+ end_at:=(p_to+1)::timestamp AT TIME ZONE 'Asia/Kolkata';
+ WITH cohort AS MATERIALIZED (
+  SELECT id,status,customer_id,machine_id FROM public.service_bookings WHERE pricing_snapshot IS NOT NULL AND created_at>=begin_at AND created_at<end_at
+ ), booking AS (
+  SELECT COUNT(*) AS total,COUNT(*) FILTER(WHERE status='completed') AS completed,
+    COUNT(*) FILTER(WHERE status='cancelled') AS cancelled,COUNT(*) FILTER(WHERE status='no_show') AS no_show,
+    COUNT(*) FILTER(WHERE status='assigned') AS awaiting_acceptance,
+    COUNT(*) FILTER(WHERE status IN ('requested','exception','reassigned')) AS unassigned,
+    COUNT(*) FILTER(WHERE EXISTS(SELECT 1 FROM public.booking_status_history h WHERE h.booking_id=cohort.id AND h.to_status='scheduled')) AS confirmed,
+    COUNT(*) FILTER(WHERE machine_id IS NOT NULL AND EXISTS(SELECT 1 FROM public.service_bookings b WHERE b.machine_id=cohort.machine_id AND b.status='completed'
+      AND b.created_at<begin_at)) AS repeat_visits FROM cohort
+ ), visit AS (
+   SELECT COUNT(*) AS visits,COUNT(*) FILTER(WHERE a.status='completed') AS closed_visits,
+      round(AVG(extract(epoch FROM a.ends_at-a.starts_at)/60) FILTER(WHERE a.status='completed'),1) AS scheduled_minutes
+   FROM public.service_appointments a JOIN cohort c ON c.id=a.booking_id
+ ), assignment AS (
+   SELECT COUNT(*) AS offers,COUNT(*) FILTER(WHERE a.accepted_at IS NOT NULL) AS accepted
+   FROM public.booking_assignments a JOIN cohort c ON c.id=a.booking_id WHERE a.appointment_id IS NOT NULL
+ ), quotes AS (
+   SELECT COUNT(*) AS sent,COUNT(*) FILTER(WHERE q.approved_at IS NOT NULL) AS approved FROM public.service_quotes q JOIN cohort b ON b.id=q.booking_id
+   WHERE q.version IS NOT NULL
+ ), quality AS (
+   SELECT COUNT(r.id) AS ratings,round(AVG(r.rating),2) AS average,COUNT(w.id) AS warranties,
+    COUNT(w.id) FILTER(WHERE EXISTS(SELECT 1 FROM public.service_warranty_claims claim WHERE claim.warranty_id=w.id)) AS claimed
+   FROM cohort b LEFT JOIN public.service_reviews r ON r.booking_id=b.id LEFT JOIN public.service_warranties w ON w.booking_id=b.id
+ ), payment AS (
+   SELECT COUNT(DISTINCT x.booking_id) FILTER(WHERE x.charge_state='applied') AS paid_bookings,
+    COALESCE(SUM(p.amount_minor) FILTER(WHERE x.charge_state='applied'),0)::text AS gross,
+    COALESCE(SUM(p.refunded_minor),0)::text AS refunded,
+    COUNT(DISTINCT x.booking_id) FILTER(WHERE p.refunded_minor>0) AS refunded_bookings
+   FROM public.service_payment_purposes x JOIN cohort b ON b.id=x.booking_id JOIN public.payments p ON p.id=x.payment_id
+ ), earnings AS (
+   SELECT COALESCE(SUM(s.net_payout_minor),0)::text AS payable,COALESCE(SUM(s.deductions_minor),0)::text AS deductions
+   FROM public.service_settlement_details x JOIN cohort b ON b.id=x.booking_id JOIN public.settlements s ON s.id=x.settlement_id
+ )
+ SELECT jsonb_build_object('from',p_from,'to',p_to,'bookings',to_jsonb(booking),'visits',to_jsonb(visit),'assignments',to_jsonb(assignment),
+   'quotes',to_jsonb(quotes),'quality',to_jsonb(quality),'payment',to_jsonb(payment),'earnings',to_jsonb(earnings))
+ INTO report FROM booking CROSS JOIN visit CROSS JOIN assignment CROSS JOIN quotes CROSS JOIN quality CROSS JOIN payment CROSS JOIN earnings;
+ RETURN report;
+END $$;
+
+REVOKE ALL ON FUNCTION public.service_create_ticket(uuid,uuid,uuid,jsonb,text),public.service_reply_ticket(uuid,uuid,uuid,jsonb,boolean,text),
+ public.service_metrics(uuid,date,date),public.service_close_refunded_dispute() FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.service_create_ticket(uuid,uuid,uuid,jsonb,text),public.service_reply_ticket(uuid,uuid,uuid,jsonb,boolean,text),
+   public.service_metrics(uuid,date,date) TO tailorpath_api;
+  GRANT SELECT ON public.support_tickets,public.ticket_messages TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0032_service_support_and_metrics.sql
+
+-- >>> BEGIN MIGRATION: 0033_studio_workspace_and_measurements.sql
+ALTER TABLE public.tailor_businesses ADD COLUMN studio_settings jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE public.tailor_customers ADD COLUMN version int NOT NULL DEFAULT 1,ADD COLUMN locality text,ADD COLUMN preferences jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE public.measurement_templates ADD COLUMN template_version int NOT NULL DEFAULT 1;
+ALTER TABLE public.customer_measurements ADD COLUMN measured_on date;
+ALTER TABLE public.measurement_versions ADD COLUMN template_snapshot jsonb,ADD COLUMN measured_on date,ADD COLUMN notes text;
+ALTER TABLE public.customer_measurements DROP CONSTRAINT customer_measurements_unit_check;
+ALTER TABLE public.measurement_versions DROP CONSTRAINT measurement_versions_unit_check;
+ALTER TABLE public.measurement_templates DROP CONSTRAINT measurement_templates_unit_check;
+ALTER TABLE public.tailor_businesses DROP CONSTRAINT tailor_businesses_default_measurement_unit_check;
+ALTER TABLE public.customer_measurements ADD CHECK(unit IN ('in','cm','mm'));
+ALTER TABLE public.measurement_versions ADD CHECK(unit IN ('in','cm','mm'));
+ALTER TABLE public.measurement_templates ADD CHECK(unit IN ('in','cm','mm'));
+ALTER TABLE public.tailor_businesses ADD CHECK(default_measurement_unit IN ('in','cm','mm'));
+CREATE INDEX studio_customer_cursor ON public.tailor_customers(tailor_business_id,id) WHERE deleted_at IS NULL;
+CREATE INDEX studio_templates_scope ON public.measurement_templates(tailor_business_id,garment_type_id,id);
+CREATE INDEX studio_measurement_versions_cursor ON public.measurement_versions(measurement_id,id);
+
+INSERT INTO public.permissions(code,domain,description)
+SELECT 'studio.'||name,'studio','Tailor Studio '||name FROM unnest(ARRAY['customers','measurements','orders','production','assignments','calendar','inventory','finance','settings','designs']) name
+ON CONFLICT DO NOTHING;
+INSERT INTO public.organization_permissions(member_role,permission_code) VALUES
+ ('manager','studio.customers'),('manager','studio.measurements'),('manager','studio.orders'),('manager','studio.production'),
+ ('manager','studio.assignments'),('manager','studio.calendar'),('manager','studio.inventory'),('manager','studio.designs'),
+ ('cutter','studio.measurements'),('cutter','studio.production'),('cutter','studio.designs'),('tailor','studio.production'),
+ ('staff','studio.production'),('dispatch','studio.calendar'),('dispatch','studio.orders'),('accountant','studio.finance'),('buyer','studio.inventory')
+ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION public.studio_business(p_actor uuid,p_org uuid,p_permission text)
+RETURNS uuid LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid;
+BEGIN
+ IF p_org IS NULL OR NOT public.app_is_org_member(p_actor,p_org) OR NOT EXISTS(SELECT 1 FROM public.organizations o
+  WHERE o.id=p_org AND o.org_type IN ('tailor_business','boutique') AND o.verification_status='approved' AND o.is_active) THEN
+  RAISE insufficient_privilege;
+ END IF;
+ IF p_permission IS NOT NULL AND NOT public.identity_org_permission(p_actor,p_org,p_permission) THEN RAISE insufficient_privilege; END IF;
+ SELECT id INTO business FROM public.tailor_businesses WHERE organization_id=p_org;
+ RETURN business;
+END $$;
+
+CREATE FUNCTION public.studio_settings(p_actor uuid,p_org uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business public.tailor_businesses;
+BEGIN
+ PERFORM public.studio_business(p_actor,p_org,'studio.settings');
+ INSERT INTO public.tailor_businesses(organization_id,business_name,city,pin_code,default_measurement_unit,invoice_prefix,studio_settings)
+ VALUES(p_org,p_data->>'name',p_data->>'city',p_data->>'pin',p_data->>'unit',p_data->>'invoicePrefix',p_data-'name'-'city'-'pin'-'unit'-'invoicePrefix')
+ ON CONFLICT(organization_id) DO UPDATE SET business_name=EXCLUDED.business_name,city=EXCLUDED.city,pin_code=EXCLUDED.pin_code,
+  default_measurement_unit=EXCLUDED.default_measurement_unit,invoice_prefix=EXCLUDED.invoice_prefix,studio_settings=EXCLUDED.studio_settings
+ RETURNING * INTO business;
+ PERFORM public.identity_audit(p_actor,'studio.settings.saved','tailor_business',business.id,p_request);
+ RETURN jsonb_build_object('id',business.id);
+END $$;
+
+CREATE FUNCTION public.studio_customer_save(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; customer public.tailor_customers; cached jsonb; scope text;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.customers');
+ IF business IS NULL THEN RAISE EXCEPTION 'Complete the Studio business settings first.' USING ERRCODE='TP409'; END IF;
+ scope:='studio.customer:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p_data||jsonb_build_object('customerId',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF p_id IS NULL THEN
+  INSERT INTO public.tailor_customers(tailor_business_id,full_name,phone_e164,email,locality,notes,preferences)
+  VALUES(business,p_data->>'name',p_data->>'phone',p_data->>'email',p_data->>'locality',p_data->>'notes',COALESCE(p_data->'preferences','{}'))
+  RETURNING * INTO customer;
+ ELSE
+  SELECT * INTO customer FROM public.tailor_customers WHERE id=p_id AND tailor_business_id=business FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF customer.version IS DISTINCT FROM (p_data->>'version')::int OR customer.deleted_at IS NOT NULL THEN
+   RAISE EXCEPTION 'Customer record changed. Refresh to continue.' USING ERRCODE='TP409'; END IF;
+  IF p_data->>'action'='archive' THEN
+   UPDATE public.tailor_customers SET deleted_at=now(),version=version+1 WHERE id=p_id RETURNING * INTO customer;
+  ELSE
+   UPDATE public.tailor_customers SET full_name=p_data->>'name',phone_e164=p_data->>'phone',email=p_data->>'email',
+    locality=p_data->>'locality',notes=p_data->>'notes',preferences=COALESCE(p_data->'preferences','{}'),version=version+1
+   WHERE id=p_id RETURNING * INTO customer;
+  END IF;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'studio.customer.saved','tailor_customer',customer.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',customer.id,'version',customer.version));
+END $$;
+
+CREATE FUNCTION public.studio_measurement_microns(p_value text,p_unit text)
+RETURNS numeric LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,public AS $$
+DECLARE fraction text[]; amount numeric; denominator int;
+BEGIN
+ IF p_value ~ '^[0-9]{1,4}([.][0-9]{1,4})?$' THEN amount:=p_value::numeric;
+ ELSIF p_unit='in' THEN
+  fraction:=regexp_match(p_value,'^(?:([0-9]{1,3}) )?([0-9]{1,2})/([0-9]{1,2})$');
+  IF fraction IS NULL THEN RAISE invalid_parameter_value; END IF;
+  denominator:=fraction[3]::int;
+  IF denominator NOT IN (2,4,8,16,32,64) OR fraction[2]::int>=denominator THEN RAISE invalid_parameter_value; END IF;
+  amount:=COALESCE(fraction[1]::int,0)+fraction[2]::numeric/denominator;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ RETURN amount*CASE p_unit WHEN 'in' THEN 25400 WHEN 'cm' THEN 10000 WHEN 'mm' THEN 1000 END;
+END $$;
+
+CREATE FUNCTION public.studio_save_template(p_actor uuid,p_org uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; template uuid; revision int; previous public.measurement_templates;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.measurements');
+ IF business IS NULL THEN RAISE EXCEPTION 'Set up the business before creating templates.' USING ERRCODE='TP409'; END IF;
+ IF p_data->>'previousId' IS NOT NULL THEN
+  SELECT * INTO previous FROM public.measurement_templates WHERE id=(p_data->>'previousId')::uuid
+   AND tailor_business_id=business AND garment_type_id=(p_data->>'garmentTypeId')::uuid;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+ END IF;
+ revision:=COALESCE(previous.template_version,0)+1;
+ INSERT INTO public.measurement_templates(tailor_business_id,garment_type_id,name,fields,unit,template_version)
+ VALUES(business,(p_data->>'garmentTypeId')::uuid,p_data->>'name',p_data->'fields',p_data->>'unit',revision) RETURNING id INTO template;
+ PERFORM public.identity_audit(p_actor,'studio.template.created','measurement_template',template,p_request);
+ RETURN jsonb_build_object('id',template,'version',revision);
+END $$;
+
+CREATE FUNCTION public.studio_measurement_save(p_actor uuid,p_org uuid,p_customer uuid,p_id uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; measurement public.customer_measurements; template public.measurement_templates; f jsonb; values_snapshot jsonb:='{}';
+ entered text; measure_unit text:=p->>'unit'; value_microns numeric; rid uuid; revision int; cached jsonb; scope text;
+ BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.measurements');
+ scope:='studio.measurement:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('customerId',p_customer,'measurementId',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.tailor_customers WHERE id=p_customer AND tailor_business_id=business AND deleted_at IS NULL) THEN RETURN NULL; END IF;
+ SELECT * INTO template FROM public.measurement_templates WHERE id=(p->>'templateId')::uuid AND (tailor_business_id=business OR (is_system AND tailor_business_id IS NULL));
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT 1 FROM jsonb_object_keys(p->'values') k WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(template.fields) e WHERE e->>'key'=k))
+ THEN RAISE EXCEPTION 'The template does not contain one or more fields.' USING ERRCODE='22023'; END IF;
+ FOR f IN SELECT value FROM jsonb_array_elements(template.fields) LOOP
+  entered:=p->'values'->>(f->>'key');
+  IF entered IS NULL THEN
+   IF COALESCE((f->>'required')::boolean,false) THEN RAISE EXCEPTION 'Complete every required measurement.' USING ERRCODE='22023'; END IF;
+   CONTINUE;
+  END IF;
+  value_microns:=public.studio_measurement_microns(entered,measure_unit);
+  IF value_microns IS NULL OR value_microns<=0 OR value_microns<public.studio_measurement_microns(f->>'min',template.unit)
+   OR value_microns>public.studio_measurement_microns(f->>'max',template.unit) THEN RAISE EXCEPTION 'A measurement is outside its template range.' USING ERRCODE='22023'; END IF;
+  values_snapshot:=values_snapshot||jsonb_build_object(f->>'key',jsonb_build_object('value',entered,'unit',measure_unit,'microns',trim_scale(value_microns)::text));
+ END LOOP;
+ IF p_id IS NULL THEN
+  INSERT INTO public.customer_measurements(tailor_business_id,tailor_customer_id,garment_type_id,template_id,label,unit,values,notes,measured_by,measured_on)
+  VALUES(business,p_customer,template.garment_type_id,template.id,p->>'label',measure_unit,values_snapshot,p->>'notes',p_actor,(p->>'measuredOn')::date)
+  RETURNING * INTO measurement;
+ ELSE
+  SELECT * INTO measurement FROM public.customer_measurements WHERE id=p_id AND tailor_business_id=business AND tailor_customer_id=p_customer FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF measurement.current_version IS DISTINCT FROM (p->>'version')::int OR measurement.garment_type_id<>template.garment_type_id THEN
+   RAISE EXCEPTION 'The measurement record changed or uses another garment template.' USING ERRCODE='TP409'; END IF;
+  UPDATE public.customer_measurements SET current_version=current_version+1,template_id=template.id,label=p->>'label',unit=measure_unit,
+    values=values_snapshot,notes=p->>'notes',measured_by=p_actor,measured_on=(p->>'measuredOn')::date WHERE id=p_id RETURNING * INTO measurement;
+ END IF;
+ revision:=measurement.current_version;
+ INSERT INTO public.measurement_versions(measurement_id,version_number,unit,values,change_notes,recorded_by,template_snapshot,measured_on,notes)
+ VALUES(measurement.id,revision,measure_unit,values_snapshot,p->>'changeNote',p_actor,
+   jsonb_build_object('id',template.id,'version',template.template_version,'name',template.name,'fields',template.fields,'unit',template.unit),
+   measurement.measured_on,measurement.notes) RETURNING id INTO rid;
+ PERFORM public.identity_audit(p_actor,'studio.measurement.versioned','measurement_version',rid,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',measurement.id,'versionId',rid,'version',revision));
+END $$;
+
+CREATE TRIGGER trg_studio_measurement_version_immutable BEFORE UPDATE OR DELETE ON public.measurement_versions
+ FOR EACH ROW WHEN(OLD.template_snapshot IS NOT NULL) EXECUTE FUNCTION public.prevent_immutable_mutation();
+ALTER TABLE public.measurement_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.measurement_templates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tailor_businesses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tailor_customers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.customer_measurements ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.tailor_businesses,public.tailor_customers,public.customer_measurements,public.measurement_versions,public.measurement_templates FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.studio_business(uuid,uuid,text),public.studio_settings(uuid,uuid,jsonb,text),
+ public.studio_customer_save(uuid,uuid,uuid,uuid,jsonb,text),public.studio_measurement_microns(text,text),
+ public.studio_save_template(uuid,uuid,jsonb,text),public.studio_measurement_save(uuid,uuid,uuid,uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.tailor_businesses,public.tailor_customers,public.customer_measurements,public.measurement_versions,public.measurement_templates,
+   public.garment_types TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.studio_business(uuid,uuid,text),public.studio_settings(uuid,uuid,jsonb,text),
+   public.studio_customer_save(uuid,uuid,uuid,uuid,jsonb,text),public.studio_save_template(uuid,uuid,jsonb,text),
+   public.studio_measurement_save(uuid,uuid,uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0033_studio_workspace_and_measurements.sql
+
+-- >>> BEGIN MIGRATION: 0034_studio_orders_and_production.sql
+ALTER TABLE public.tailoring_orders ADD COLUMN studio_version int NOT NULL DEFAULT 1,ADD COLUMN commercial_snapshot jsonb,
+ ADD COLUMN confirmed_at timestamptz;
+ALTER TABLE public.tailoring_orders DROP CONSTRAINT tailoring_orders_status_check;
+ALTER TABLE public.tailoring_orders ADD CHECK(status IN ('draft','confirmed','cutting','stitching','trial','alteration','ready','delivered','cancelled','on_hold',
+ 'in_production','partially_ready','partially_delivered'));
+ALTER TABLE public.tailoring_order_items ADD COLUMN version int NOT NULL DEFAULT 1,
+ ADD COLUMN measurement_version_id uuid REFERENCES public.measurement_versions(id) ON DELETE RESTRICT,
+ ADD COLUMN measurement_snapshot jsonb,ADD COLUMN studio_spec jsonb,ADD COLUMN pricing_snapshot jsonb,ADD COLUMN previous_stage text;
+ALTER TABLE public.staff_assignments ADD COLUMN garment_id uuid REFERENCES public.tailoring_order_items(id) ON DELETE RESTRICT;
+ALTER TABLE public.staff_assignments DROP CONSTRAINT staff_assignments_status_check;
+ALTER TABLE public.staff_assignments ADD CHECK(status IN ('assigned','in_progress','completed','reassigned','cancelled'));
+CREATE UNIQUE INDEX studio_assignment_current ON public.staff_assignments(garment_id,stage) WHERE status IN ('assigned','in_progress') AND garment_id IS NOT NULL;
+CREATE INDEX studio_orders_cursor ON public.tailoring_orders(tailor_business_id,id) WHERE commercial_snapshot IS NOT NULL;
+CREATE INDEX studio_order_items_lookup ON public.tailoring_order_items(tailoring_order_id,id);
+CREATE INDEX studio_staff_assigned_work ON public.staff_assignments(staff_id,garment_id,status);
+
+CREATE TABLE public.studio_garment_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),garment_id uuid NOT NULL REFERENCES public.tailoring_order_items(id),
+ old_stage text NOT NULL,new_stage text NOT NULL, actor_id uuid REFERENCES public.profiles(id),reason text,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX studio_garment_history ON public.studio_garment_events(garment_id,created_at DESC,id);
+CREATE TRIGGER studio_garment_history_immutable BEFORE UPDATE OR DELETE ON public.studio_garment_events
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE TABLE public.studio_designs (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),business_id uuid NOT NULL REFERENCES public.tailor_businesses(id),
+ name text NOT NULL,garment_type_id uuid REFERENCES public.garment_types(id),description text NOT NULL,archived_at timestamptz,
+ reference_path text,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX studio_designs_business ON public.studio_designs(business_id,id) WHERE archived_at IS NULL;
+CREATE TABLE public.studio_price_list (
+ business_id uuid NOT NULL REFERENCES public.tailor_businesses(id),garment_type_id uuid NOT NULL REFERENCES public.garment_types(id),
+ unit_price_minor bigint NOT NULL CHECK(unit_price_minor>=0),PRIMARY KEY(business_id,garment_type_id)
+);
+
+CREATE FUNCTION public.studio_create_order(p_actor uuid,p_org uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; customer uuid:=(p->>'customerId')::uuid; order_id uuid; garment public.garment_types; entry jsonb;
+ revision uuid; measurement_id uuid; measured jsonb; design jsonb; unit_cost bigint; qty int; subtotal bigint:=0;
+ additions bigint; deduction bigint; gross bigint; tax bigint; rate int; pricing jsonb; cached jsonb; scope text; parent uuid:=(p->>'parentId')::uuid;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.orders');
+ scope:='studio.order:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p);
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ PERFORM 1 FROM public.tailor_customers WHERE id=customer AND tailor_business_id=business AND deleted_at IS NULL FOR SHARE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF parent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.tailoring_orders WHERE id=parent AND tailor_business_id=business AND tailor_customer_id=customer)
+ THEN RETURN NULL; END IF;
+ IF jsonb_array_length(p->'garments') NOT BETWEEN 1 AND 40 THEN RAISE invalid_parameter_value; END IF;
+ SELECT COALESCE((studio_settings->>'taxBps')::int,0) INTO rate FROM public.tailor_businesses WHERE id=business FOR SHARE;
+ INSERT INTO public.tailoring_orders(tailor_business_id,tailor_customer_id,parent_order_id,status,priority,delivery_due_at,notes,created_by)
+ VALUES(business,customer,parent,'draft',p->>'priority',(p->>'dueAt')::timestamptz,p->>'notes',p_actor) RETURNING id INTO order_id;
+ FOR entry IN SELECT value FROM jsonb_array_elements(p->'garments') LOOP
+   SELECT * INTO garment FROM public.garment_types WHERE id=(entry->>'garmentTypeId')::uuid AND is_active;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Choose an active garment type.' USING ERRCODE='22023'; END IF;
+   revision:=(entry->>'measurementVersionId')::uuid;measured:=NULL;measurement_id:=NULL;design:=NULL;
+   IF revision IS NOT NULL THEN
+    SELECT m.id,jsonb_build_object('measurementId',m.id,'revisionId',v.id,'version',v.version_number,'unit',v.unit,
+     'values',v.values,'template',v.template_snapshot,'measuredOn',v.measured_on)
+    INTO measurement_id,measured FROM public.measurement_versions v JOIN public.customer_measurements m ON m.id=v.measurement_id
+    WHERE v.id=revision AND m.tailor_business_id=business AND m.tailor_customer_id=customer AND m.garment_type_id=garment.id AND v.template_snapshot IS NOT NULL;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select an applicable measurement revision for this customer.' USING ERRCODE='TP409'; END IF;
+   END IF;
+   IF entry->>'designId' IS NOT NULL THEN
+    SELECT jsonb_build_object('id',d.id,'name',d.name,'description',d.description,'hasReference',d.reference_path IS NOT NULL) INTO design FROM public.studio_designs d
+    WHERE id=(entry->>'designId')::uuid AND business_id=business AND archived_at IS NULL AND (d.garment_type_id IS NULL OR d.garment_type_id=garment.id);
+    IF NOT FOUND THEN RETURN NULL; END IF;
+   END IF;
+   qty:=(entry->>'quantity')::int;
+   SELECT COALESCE((SELECT l.unit_price_minor FROM public.studio_price_list l WHERE business_id=business AND garment_type_id=garment.id),garment.default_base_price_minor) INTO unit_cost;
+   additions:=COALESCE((entry->>'additionsMinor')::bigint,0);
+   deduction:=COALESCE((entry->>'discountMinor')::bigint,0);
+   IF deduction>unit_cost*qty+additions THEN RAISE EXCEPTION 'A garment discount exceeds its price.' USING ERRCODE='22023'; END IF;
+   gross:=unit_cost*qty+additions-deduction;
+   tax:=round(gross::numeric*rate/(10000+rate))::bigint;
+   pricing:=jsonb_build_object('baseMinor',unit_cost::text,'additionsMinor',additions::text,'discountMinor',deduction::text,
+    'totalMinor',gross::text,'taxMinor',tax::text,'taxBps',rate);
+   INSERT INTO public.tailoring_order_items(tailoring_order_id,garment_type_id,measurement_id,measurement_version_id,measurement_snapshot,title,
+     quantity,unit_price_minor,fabric_details,stitching_instructions,item_status,studio_spec,pricing_snapshot)
+   VALUES(order_id,garment.id,measurement_id,revision,measured,COALESCE(entry->>'title',garment.name),qty,unit_cost,
+     entry->>'fabric',entry->>'instructions','draft',jsonb_build_object('fit',entry->>'fit','design',design,'widthMm',entry->>'widthMm',
+      'workflow',COALESCE(entry->>'workflow','standard'),'customization',COALESCE(entry->'customization','{}')),pricing);
+   subtotal:=subtotal+gross;
+ END LOOP;
+ UPDATE public.tailoring_orders SET total_amount_minor=subtotal,
+  commercial_snapshot=jsonb_build_object('totalMinor',subtotal::text,'taxBps',rate,'currency','INR','pricingBasis','inclusive')
+ WHERE id=order_id;
+ INSERT INTO public.tailoring_order_status_history(tailoring_order_id,to_status,actor_id) VALUES(order_id,'draft',p_actor);
+ PERFORM public.identity_audit(p_actor,'studio.order.created','tailoring_order',order_id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',order_id,'version',1,'totalMinor',subtotal::text));
+END $$;
+
+CREATE FUNCTION public.studio_order_state(p_order uuid,p_next text,p_actor uuid,p_reason text)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE before_state text;
+BEGIN
+ SELECT status INTO before_state FROM public.tailoring_orders WHERE id=p_order FOR UPDATE;
+ IF before_state=p_next THEN RETURN; END IF;
+ UPDATE public.tailoring_orders SET status=p_next,studio_version=studio_version+1,
+  confirmed_at=CASE WHEN p_next='confirmed' THEN COALESCE(confirmed_at,now()) ELSE confirmed_at END,
+  delivered_at=CASE WHEN p_next='delivered' THEN now() ELSE delivered_at END WHERE id=p_order;
+ INSERT INTO public.tailoring_order_status_history(tailoring_order_id,from_status,to_status,actor_id,notes)
+ VALUES(p_order,before_state,p_next,p_actor,p_reason);
+ INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+ VALUES('tailoring_order',p_order,'studio.order.'||p_next,'{}');
+END $$;
+
+CREATE FUNCTION public.studio_confirm_order(p_actor uuid,p_org uuid,p_id uuid,p_version int,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; item public.tailoring_orders;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.orders');
+ SELECT * INTO item FROM public.tailoring_orders WHERE id=p_id AND tailor_business_id=business AND commercial_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF item.status<>'draft' OR item.studio_version<>p_version THEN RAISE EXCEPTION 'Refresh the order before confirming.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.tailoring_order_items SET item_status=CASE WHEN measurement_snapshot IS NULL AND studio_spec->>'workflow'<>'alteration'
+   THEN 'measurement_pending' ELSE 'confirmed' END,version=version+1 WHERE tailoring_order_id=p_id;
+ PERFORM public.studio_order_state(p_id,'confirmed',p_actor,NULL);
+ PERFORM public.identity_audit(p_actor,'studio.order.confirmed','tailoring_order',p_id,p_request);
+ RETURN jsonb_build_object('id',p_id,'version',item.studio_version+1);
+END $$;
+
+CREATE FUNCTION public.studio_assigned(p_actor uuid,p_garment uuid,p_stage text DEFAULT NULL)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.staff_assignments a JOIN public.tailor_staff s ON s.id=a.staff_id AND s.is_active
+  WHERE s.user_id=p_actor AND a.garment_id=p_garment AND a.status IN ('assigned','in_progress')
+  AND (p_stage IS NULL OR a.stage=p_stage OR (p_stage IN ('trial_ready','trial_completed','quality_check','ready','delivered') AND a.stage='finishing')))
+$$;
+
+CREATE FUNCTION public.studio_garment_update(p_actor uuid,p_org uuid,p_order uuid,p_garment uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; o public.tailoring_orders; g public.tailoring_order_items; next text:=p->>'stage'; from_stage text; workflow text;
+ snapshot jsonb; measurement uuid; permitted boolean; derived text;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.production');
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=business AND confirmed_at IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO g FROM public.tailoring_order_items WHERE id=p_garment AND tailoring_order_id=o.id FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF NOT (public.identity_org_permission(p_actor,p_org,'studio.assignments') OR public.studio_assigned(p_actor,p_garment)) THEN RETURN NULL; END IF;
+ IF g.version IS DISTINCT FROM (p->>'version')::int THEN RAISE EXCEPTION 'Garment version changed. Refresh before updating.' USING ERRCODE='TP409'; END IF;
+ IF g.item_status IN ('cancelled','delivered') THEN RAISE EXCEPTION 'The garment is already closed.' USING ERRCODE='TP409'; END IF;
+ IF NOT public.identity_org_permission(p_actor,p_org,'studio.assignments') AND NOT (public.studio_assigned(p_actor,g.id,next) OR public.studio_assigned(p_actor,g.id,g.item_status)) THEN RAISE insufficient_privilege; END IF;
+ workflow:=g.studio_spec->>'workflow'; from_stage:=g.item_status;
+ permitted:=CASE from_stage
+  WHEN 'measurement_pending' THEN next='confirmed' AND p->>'measurementVersionId' IS NOT NULL
+  WHEN 'confirmed' THEN next=CASE WHEN workflow='alteration' THEN 'alteration' ELSE 'cutting' END
+  WHEN 'cutting' THEN next='stitching'
+  WHEN 'stitching' THEN next IN ('embroidery','trial_ready') OR (workflow='no_trial' AND next='quality_check')
+  WHEN 'embroidery' THEN next='trial_ready' OR (workflow='no_trial' AND next='quality_check')
+  WHEN 'trial_ready' THEN next='trial_completed'
+  WHEN 'trial_completed' THEN next IN ('alteration','quality_check')
+  WHEN 'alteration' THEN next='quality_check'
+  WHEN 'quality_check' THEN next IN ('ready','alteration')
+  WHEN 'ready' THEN next='delivered'
+  WHEN 'on_hold' THEN next=g.previous_stage
+  ELSE false END;
+ IF next='cancelled' OR (next='on_hold' AND from_stage<>'on_hold') THEN
+   permitted:=p->>'reason' IS NOT NULL AND public.identity_org_permission(p_actor,p_org,'studio.assignments');
+ END IF;
+ IF next='cancelled' AND EXISTS(SELECT 1 FROM public.studio_documents WHERE order_id=o.id AND kind='final_bill') THEN
+   RAISE EXCEPTION 'Reconcile the issued final bill before cancelling any garment.' USING ERRCODE='TP409'; END IF;
+ IF next='cancelled' AND EXISTS(SELECT 1 FROM public.studio_receipts WHERE order_id=o.id AND reversed_at IS NULL) THEN
+   RAISE EXCEPTION 'Reverse or reconcile recorded payments before cancelling a garment.' USING ERRCODE='TP409'; END IF;
+ IF next IN ('cancelled','delivered') AND (EXISTS(SELECT 1 FROM public.studio_material_allocations WHERE garment_id=g.id)
+  OR EXISTS(SELECT 1 FROM public.studio_custody_allocations WHERE garment_id=g.id)) THEN
+  RAISE EXCEPTION 'Reconcile this garment’s material allocations before closing it.' USING ERRCODE='TP409'; END IF;
+ IF NOT COALESCE(permitted,false) THEN RAISE EXCEPTION 'This garment cannot move to that stage.' USING ERRCODE='TP409'; END IF;
+ IF from_stage='measurement_pending' AND next='confirmed' THEN
+   SELECT m.id,jsonb_build_object('measurementId',m.id,'revisionId',v.id,'version',v.version_number,'unit',v.unit,
+    'values',v.values,'template',v.template_snapshot,'measuredOn',v.measured_on)
+   INTO measurement,snapshot FROM public.measurement_versions v JOIN public.customer_measurements m ON m.id=v.measurement_id
+   WHERE v.id=(p->>'measurementVersionId')::uuid AND m.tailor_business_id=business AND m.tailor_customer_id=o.tailor_customer_id
+    AND m.garment_type_id=g.garment_type_id AND v.template_snapshot IS NOT NULL;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Select the correct garment measurement revision.' USING ERRCODE='TP409'; END IF;
+ END IF;
+ UPDATE public.tailoring_order_items SET item_status=next,version=version+1,
+  previous_stage=CASE WHEN next='on_hold' THEN from_stage END,measurement_id=COALESCE(measurement,measurement_id),
+  measurement_version_id=CASE WHEN snapshot IS NOT NULL THEN (p->>'measurementVersionId')::uuid ELSE measurement_version_id END,
+  measurement_snapshot=COALESCE(snapshot,measurement_snapshot) WHERE id=g.id;
+ UPDATE public.staff_assignments SET status=CASE WHEN next='cancelled' THEN 'cancelled' ELSE 'completed' END
+  WHERE garment_id=g.id AND status IN ('assigned','in_progress') AND (next='cancelled' OR (stage=from_stage AND next<>'on_hold'));
+ UPDATE public.staff_assignments SET status='in_progress' WHERE garment_id=g.id AND stage=next AND status='assigned';
+ INSERT INTO public.studio_garment_events(garment_id,old_stage,new_stage,actor_id,reason) VALUES(g.id,from_stage,next,p_actor,p->>'reason');
+ SELECT CASE WHEN bool_and(item_status='cancelled') THEN 'cancelled'
+   WHEN bool_and(item_status IN ('delivered','cancelled')) THEN 'delivered'
+   WHEN bool_or(item_status='delivered') THEN 'partially_delivered'
+   WHEN bool_and(item_status IN ('ready','cancelled')) THEN 'ready'
+   WHEN bool_or(item_status='ready') THEN 'partially_ready'
+   WHEN bool_and(item_status='on_hold') THEN 'on_hold'
+   WHEN bool_and(item_status IN ('confirmed','measurement_pending','cancelled')) THEN 'confirmed' ELSE 'in_production' END
+ INTO derived FROM public.tailoring_order_items WHERE tailoring_order_id=o.id;
+ PERFORM public.studio_order_state(o.id,derived,p_actor,p->>'reason');
+ PERFORM public.identity_audit(p_actor,'studio.garment.'||next,'tailoring_order_item',g.id,p_request);
+ RETURN jsonb_build_object('id',g.id,'version',g.version+1,'stage',next,'orderStatus',derived);
+END $$;
+
+CREATE FUNCTION public.studio_assign(p_actor uuid,p_org uuid,p_order uuid,p_garment uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; staff uuid:=(p->>'staffId')::uuid; assigned uuid; step text:=p->>'stage';
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.assignments');
+ PERFORM 1 FROM public.tailoring_orders o WHERE id=p_order AND tailor_business_id=business AND o.status NOT IN ('draft','delivered','cancelled') FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM 1 FROM public.tailoring_order_items WHERE id=p_garment AND tailoring_order_id=p_order AND item_status NOT IN ('delivered','cancelled') FOR UPDATE;
+ IF NOT FOUND OR NOT EXISTS(SELECT 1 FROM public.tailor_staff WHERE id=staff AND tailor_business_id=business AND is_active) THEN RETURN NULL; END IF;
+ UPDATE public.staff_assignments SET status='reassigned' WHERE garment_id=p_garment AND stage=step AND status IN ('assigned','in_progress');
+ INSERT INTO public.staff_assignments(tailoring_order_id,staff_id,garment_id,stage,due_at)
+ VALUES(p_order,staff,p_garment,step,(p->>'dueAt')::timestamptz) RETURNING id INTO assigned;
+ PERFORM public.identity_audit(p_actor,'studio.garment.assigned','staff_assignment',assigned,p_request);
+ RETURN jsonb_build_object('id',assigned);
+END $$;
+
+CREATE FUNCTION public.studio_order_view(p_actor uuid,p_org uuid,p_id uuid)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; o public.tailoring_orders; broader boolean; finance boolean; production boolean;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,NULL);
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_id AND tailor_business_id=business AND commercial_snapshot IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ broader:=public.identity_org_permission(p_actor,p_org,'studio.orders') OR public.identity_org_permission(p_actor,p_org,'studio.assignments');
+ finance:=public.identity_org_permission(p_actor,p_org,'studio.finance');
+ production:=public.identity_org_permission(p_actor,p_org,'studio.production');
+ IF NOT (broader OR finance OR (production AND EXISTS(SELECT 1 FROM public.tailoring_order_items g WHERE g.tailoring_order_id=o.id AND public.studio_assigned(p_actor,g.id)))) THEN RETURN NULL; END IF;
+ RETURN jsonb_build_object('id',o.id,'number',o.order_number,'status',o.status,'priority',o.priority,'version',o.studio_version,'dueAt',o.delivery_due_at,
+  'customerId',CASE WHEN broader THEN o.tailor_customer_id END,
+  'customer',CASE WHEN broader THEN (SELECT full_name FROM public.tailor_customers WHERE id=o.tailor_customer_id) END,
+  'canManage',broader,'canFinance',finance,'canAssign',public.identity_org_permission(p_actor,p_org,'studio.assignments'),'canProduce',production,
+  'totalMinor',CASE WHEN broader OR finance THEN o.total_amount_minor::text END,
+  'billableMinor',CASE WHEN broader OR finance THEN (SELECT COALESCE(sum((g.pricing_snapshot->>'totalMinor')::bigint),0)::text FROM public.tailoring_order_items g
+    WHERE g.tailoring_order_id=o.id AND g.item_status<>'cancelled') END,
+  'garments',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',g.id,'title',g.title,'quantity',g.quantity,'stage',g.item_status,'version',g.version,
+    'garmentTypeId',g.garment_type_id,'measurement',CASE WHEN broader OR production THEN g.measurement_snapshot END,
+    'spec',CASE WHEN broader OR production THEN g.studio_spec END,'previousStage',g.previous_stage,
+    'pricing',CASE WHEN broader OR finance THEN g.pricing_snapshot END,'instructions',CASE WHEN broader OR production THEN g.stitching_instructions END,
+    'assignments',CASE WHEN broader OR production THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'staff',s.staff_name,'stage',a.stage,'status',a.status))
+      FROM public.staff_assignments a JOIN public.tailor_staff s ON s.id=a.staff_id WHERE a.garment_id=g.id AND a.status IN ('assigned','in_progress')),'[]') ELSE '[]'::jsonb END)
+   ORDER BY g.created_at,g.id) FROM public.tailoring_order_items g WHERE g.tailoring_order_id=o.id AND (broader OR finance OR public.studio_assigned(p_actor,g.id))),'[]'),
+  'history',CASE WHEN broader THEN COALESCE((SELECT jsonb_agg(to_jsonb(h)) FROM (
+    SELECT to_status,created_at FROM public.tailoring_order_status_history WHERE tailoring_order_id=o.id ORDER BY created_at DESC,id DESC LIMIT 50) h),'[]') ELSE '[]'::jsonb END);
+END $$;
+
+ALTER TABLE public.studio_garment_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.studio_designs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.studio_price_list ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.studio_garment_events,public.studio_designs,public.studio_price_list,public.tailoring_orders,public.tailoring_order_items,
+ public.tailoring_order_status_history,public.staff_assignments,public.tailor_staff,public.tailoring_order_attachments FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.studio_create_order(uuid,uuid,uuid,jsonb,text),public.studio_order_state(uuid,text,uuid,text),
+ public.studio_confirm_order(uuid,uuid,uuid,int,text),public.studio_assigned(uuid,uuid,text),public.studio_garment_update(uuid,uuid,uuid,uuid,jsonb,text),
+ public.studio_assign(uuid,uuid,uuid,uuid,jsonb,text),public.studio_order_view(uuid,uuid,uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.studio_garment_events,public.studio_designs,public.studio_price_list,public.tailoring_orders,public.tailoring_order_items,
+   public.tailoring_order_status_history,public.staff_assignments,public.tailor_staff TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.studio_create_order(uuid,uuid,uuid,jsonb,text),public.studio_confirm_order(uuid,uuid,uuid,int,text),
+   public.studio_assigned(uuid,uuid,text),public.studio_garment_update(uuid,uuid,uuid,uuid,jsonb,text),
+   public.studio_assign(uuid,uuid,uuid,uuid,jsonb,text),public.studio_order_view(uuid,uuid,uuid) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0034_studio_orders_and_production.sql
+
+-- >>> BEGIN MIGRATION: 0035_studio_materials_and_finance.sql
+ALTER TABLE public.tailor_inventory ADD COLUMN reserved_qty numeric(12,3) NOT NULL DEFAULT 0,
+ ADD CONSTRAINT studio_stock_reserved CHECK(reserved_qty BETWEEN 0 AND qty_on_hand);
+ALTER TABLE public.tailor_inventory_movements DROP CONSTRAINT tailor_inventory_movements_movement_type_check;
+ALTER TABLE public.tailor_inventory_movements ADD CHECK(movement_type IN ('purchase','consume_order','adjustment','wastage','reserve','release','return'));
+ALTER TABLE public.tailor_inventory_movements ADD COLUMN garment_id uuid REFERENCES public.tailoring_order_items(id),ADD COLUMN cost_minor bigint,
+ ADD COLUMN recorded_by uuid REFERENCES public.profiles(id);
+CREATE INDEX studio_stock_items ON public.tailor_inventory(tailor_business_id,id);
+
+CREATE TABLE public.studio_material_allocations (
+ garment_id uuid NOT NULL REFERENCES public.tailoring_order_items(id),stock_id uuid NOT NULL REFERENCES public.tailor_inventory(id),
+ qty numeric(12,3) NOT NULL CHECK(qty>0),PRIMARY KEY(garment_id,stock_id)
+);
+CREATE TABLE public.studio_customer_materials (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),order_id uuid NOT NULL REFERENCES public.tailoring_orders(id),
+ name text NOT NULL,unit text NOT NULL,condition text NOT NULL,received numeric(12,3) NOT NULL CHECK(received>0),
+ reserved numeric(12,3) NOT NULL DEFAULT 0,used numeric(12,3) NOT NULL DEFAULT 0,returned numeric(12,3) NOT NULL DEFAULT 0,
+ CHECK(reserved>=0 AND used>=0 AND returned>=0 AND received>=reserved+used+returned)
+);
+CREATE INDEX studio_customer_material_order ON public.studio_customer_materials(order_id,id);
+CREATE TABLE public.studio_custody_allocations (
+ garment_id uuid NOT NULL REFERENCES public.tailoring_order_items(id),material_id uuid NOT NULL REFERENCES public.studio_customer_materials(id),
+ qty numeric(12,3) NOT NULL CHECK(qty>0),PRIMARY KEY(garment_id,material_id)
+);
+CREATE TABLE public.studio_material_events (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),material_id uuid NOT NULL REFERENCES public.studio_customer_materials(id),
+ garment_id uuid REFERENCES public.tailoring_order_items(id),actor_id uuid REFERENCES public.profiles(id),
+ operation text NOT NULL,qty numeric(12,3) NOT NULL CHECK(qty>0),reason text,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.studio_procurement_receipts (
+ order_item_id uuid PRIMARY KEY REFERENCES public.order_items(id),business_id uuid NOT NULL REFERENCES public.tailor_businesses(id),
+ stock_id uuid NOT NULL REFERENCES public.tailor_inventory(id),quantity numeric(12,3) NOT NULL CHECK(quantity>0),cost_minor bigint NOT NULL CHECK(cost_minor>=0),
+ actor_id uuid REFERENCES public.profiles(id),created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.studio_receipts (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),order_id uuid NOT NULL REFERENCES public.tailoring_orders(id),amount_minor bigint NOT NULL CHECK(amount_minor>0),
+ method text NOT NULL CHECK(method IN ('cash','upi','bank','other')),external_reference text,recorded_by uuid REFERENCES public.profiles(id),
+ recorded_at timestamptz NOT NULL DEFAULT now(),reversed_by uuid REFERENCES public.profiles(id),reversed_at timestamptz, reversal_reason text,
+ CHECK((reversed_at IS NULL)=(reversed_by IS NULL))
+);
+CREATE INDEX studio_receipts_order ON public.studio_receipts(order_id,id);
+CREATE UNIQUE INDEX studio_receipts_external_reference ON public.studio_receipts(order_id,method,lower(external_reference))
+ WHERE external_reference IS NOT NULL;
+ALTER TABLE public.commerce_ledger_transactions DROP CONSTRAINT commerce_ledger_transactions_kind_check;
+ALTER TABLE public.commerce_ledger_transactions ADD CHECK(kind IN ('capture','refund','commission','settlement','studio_receipt','studio_reversal'));
+ALTER TABLE public.financial_ledger_entries DROP CONSTRAINT financial_ledger_entries_account_type_check;
+ALTER TABLE public.financial_ledger_entries ADD CHECK(account_type IN ('customer_receivable','escrow_holding','vendor_payable','technician_payable',
+ 'creator_payable','platform_commission','tax_payable','gateway_fee','refund_clearing','studio_cash','studio_bank'));
+ALTER TABLE public.business_expenses ADD COLUMN order_id uuid REFERENCES public.tailoring_orders(id),ADD COLUMN paid boolean NOT NULL DEFAULT false,
+ ADD COLUMN archived_at timestamptz;
+CREATE INDEX studio_expense_scope ON public.business_expenses(tailor_business_id,expense_date,id);
+
+CREATE FUNCTION public.studio_stock_create(p_actor uuid,p_org uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; rid uuid;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.inventory');
+ IF business IS NULL THEN RAISE EXCEPTION 'Set up your Studio business first.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.tailor_inventory(tailor_business_id,item_name,category,unit,reorder_level)
+ VALUES(business,p->>'name',p->>'category',p->>'unit',(p->>'reorder')::numeric) RETURNING id INTO rid;
+ PERFORM public.identity_audit(p_actor,'studio.inventory.created','tailor_inventory',rid,p_request);
+ RETURN jsonb_build_object('id',rid);
+END $$;
+
+CREATE FUNCTION public.studio_stock_move(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; stock public.tailor_inventory; method text:=p->>'operation'; qty numeric:=(p->>'quantity')::numeric;
+ unit_minor bigint:=(p->>'unitMinor')::bigint; g uuid:=(p->>'garmentId')::uuid; order_ref uuid:=(p->>'orderId')::uuid; available numeric;
+ delta numeric; reserve_delta numeric:=0; cost bigint; alloc numeric; cached jsonb; scope text; entry uuid;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.inventory');scope:='studio.stock:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('stockId',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF qty IS NULL OR qty<=0 OR scale(qty)>3 THEN RAISE invalid_parameter_value; END IF;
+ IF (g IS NULL)<>(order_ref IS NULL) THEN RAISE invalid_parameter_value; END IF;
+ IF g IS NOT NULL THEN
+   PERFORM 1 FROM public.tailoring_orders WHERE id=order_ref AND tailor_business_id=business AND confirmed_at IS NOT NULL
+      AND status NOT IN ('delivered','cancelled') FOR UPDATE;
+   IF NOT FOUND OR NOT EXISTS(SELECT 1 FROM public.tailoring_order_items WHERE id=g AND tailoring_order_id=order_ref AND item_status NOT IN ('delivered','cancelled'))
+    THEN RETURN NULL; END IF;
+ END IF;
+ SELECT * INTO stock FROM public.tailor_inventory WHERE id=p_id AND tailor_business_id=business FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF stock.unit IN ('piece','pack','spool','set','cone','roll','box') AND mod(qty,1)<>0 THEN RAISE invalid_parameter_value; END IF;
+ available:=stock.qty_on_hand-stock.reserved_qty;
+ IF method IN ('reserve','release','consume_order') THEN
+   IF g IS NULL THEN RAISE invalid_parameter_value; END IF;
+   SELECT a.qty INTO alloc FROM public.studio_material_allocations a WHERE a.garment_id=g AND a.stock_id=p_id FOR UPDATE;
+   alloc:=COALESCE(alloc,0);
+   IF method='reserve' THEN
+     IF qty>available THEN RAISE EXCEPTION 'Not enough unreserved stock.' USING ERRCODE='TP411'; END IF;
+     reserve_delta:=qty;delta:=0;
+   ELSE
+     IF qty>alloc THEN RAISE EXCEPTION 'This garment has insufficient allocated material.' USING ERRCODE='TP411'; END IF;
+     reserve_delta:=-qty;delta:=CASE WHEN method='consume_order' THEN -qty ELSE 0 END;
+   END IF;
+   IF alloc+reserve_delta=0 THEN DELETE FROM public.studio_material_allocations WHERE garment_id=g AND stock_id=p_id;
+   ELSE INSERT INTO public.studio_material_allocations VALUES(g,p_id,alloc+reserve_delta)
+    ON CONFLICT(garment_id,stock_id) DO UPDATE SET qty=EXCLUDED.qty; END IF;
+ ELSIF method='purchase' THEN
+   IF unit_minor IS NULL THEN RAISE invalid_parameter_value; END IF;
+   delta:=qty;
+ ELSIF method IN ('wastage','adjustment_out') THEN
+   IF qty>available THEN RAISE EXCEPTION 'Not enough unreserved stock.' USING ERRCODE='TP411'; END IF;
+   delta:=-qty;
+ ELSIF method='adjustment_in' THEN delta:=qty;unit_minor:=COALESCE(unit_minor,stock.avg_cost_minor);
+ ELSE RAISE invalid_parameter_value; END IF;
+ cost:=round(qty*CASE WHEN delta>0 THEN unit_minor ELSE stock.avg_cost_minor END)::bigint;
+ UPDATE public.tailor_inventory SET qty_on_hand=qty_on_hand+delta,reserved_qty=reserved_qty+reserve_delta,
+  avg_cost_minor=CASE WHEN delta>0 THEN round((qty_on_hand*avg_cost_minor+delta*unit_minor)/(qty_on_hand+delta))::bigint ELSE avg_cost_minor END
+ WHERE id=p_id;
+ INSERT INTO public.tailor_inventory_movements(tailor_inventory_id,movement_type,delta_qty,tailoring_order_id,garment_id,cost_minor,notes,recorded_by)
+ VALUES(p_id,CASE WHEN method IN ('adjustment_in','adjustment_out') THEN 'adjustment' ELSE method END,
+  CASE WHEN delta=0 THEN reserve_delta ELSE delta END,order_ref,g,CASE WHEN delta<>0 THEN cost END,p->>'reason',p_actor) RETURNING id INTO entry;
+ PERFORM public.identity_audit(p_actor,'studio.inventory.'||method,'tailor_inventory',p_id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',entry));
+END $$;
+
+CREATE FUNCTION public.studio_custody(p_actor uuid,p_org uuid,p_order uuid,p_key uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; m public.studio_customer_materials; material uuid:=(p->>'materialId')::uuid; g uuid:=(p->>'garmentId')::uuid;
+ method text:=p->>'operation'; q numeric:=(p->>'quantity')::numeric; allocated numeric; difference numeric;
+ cached jsonb; scope text;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.inventory');scope:='studio.custody:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('orderId',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ PERFORM 1 FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=business AND commercial_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF q IS NULL OR q<=0 OR scale(q)>3 THEN RAISE invalid_parameter_value; END IF;
+ IF method='receive' THEN
+   IF EXISTS(SELECT 1 FROM public.tailoring_orders WHERE id=p_order AND status IN ('cancelled','delivered')) THEN
+    RAISE EXCEPTION 'This order is closed to new material receipts.' USING ERRCODE='TP409'; END IF;
+   IF p->>'unit' IN ('piece','pack','spool','set','cone','roll','box') AND mod(q,1)<>0 THEN RAISE invalid_parameter_value; END IF;
+   INSERT INTO public.studio_customer_materials(order_id,name,unit,condition,received) VALUES(p_order,p->>'name',p->>'unit',p->>'condition',q)
+    RETURNING id INTO material;
+ ELSE
+   SELECT * INTO m FROM public.studio_customer_materials WHERE id=material AND order_id=p_order FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF m.unit IN ('piece','pack','spool','set','cone','roll','box') AND mod(q,1)<>0 THEN RAISE invalid_parameter_value; END IF;
+   IF method='return' THEN
+    IF q>m.received-m.reserved-m.used-m.returned THEN RAISE EXCEPTION 'Return only unused, unallocated customer material.' USING ERRCODE='TP409'; END IF;
+    UPDATE public.studio_customer_materials SET returned=returned+q WHERE id=material;
+   ELSIF method IN ('allocate','release','consume') THEN
+    IF NOT EXISTS(SELECT 1 FROM public.tailoring_order_items WHERE id=g AND tailoring_order_id=p_order AND (method='release' OR item_status NOT IN ('cancelled','delivered'))) THEN RETURN NULL; END IF;
+    SELECT qty INTO allocated FROM public.studio_custody_allocations WHERE material_id=material AND garment_id=g FOR UPDATE;
+    allocated:=COALESCE(allocated,0);
+    IF (method='allocate' AND q>m.received-m.reserved-m.used-m.returned) OR (method<>'allocate' AND q>allocated) THEN
+     RAISE EXCEPTION 'Quantity exceeds the available customer material.' USING ERRCODE='TP409'; END IF;
+    difference:=CASE WHEN method='allocate' THEN q ELSE -q END;
+    IF allocated+difference=0 THEN DELETE FROM public.studio_custody_allocations WHERE garment_id=g AND material_id=material;
+    ELSE INSERT INTO public.studio_custody_allocations VALUES(g,material,allocated+difference)
+     ON CONFLICT(garment_id,material_id) DO UPDATE SET qty=EXCLUDED.qty; END IF;
+    UPDATE public.studio_customer_materials SET reserved=reserved+difference,used=used+CASE WHEN method='consume' THEN q ELSE 0 END WHERE id=material;
+   ELSE RAISE invalid_parameter_value; END IF;
+ END IF;
+ INSERT INTO public.studio_material_events(material_id,garment_id,actor_id,operation,qty,reason) VALUES(material,g,p_actor,method,q,p->>'reason');
+ PERFORM public.identity_audit(p_actor,'studio.custody.'||method,'studio_customer_material',material,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',material));
+END $$;
+
+CREATE FUNCTION public.studio_procure(p_actor uuid,p_org uuid,p_item uuid,p_stock uuid,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; source public.order_items; stock public.tailor_inventory; received public.studio_procurement_receipts;
+ qty numeric; unit text; cost bigint;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.inventory');
+ IF business IS NULL THEN RETURN NULL; END IF;
+ SELECT i.* INTO source FROM public.order_items i JOIN public.orders o ON o.id=i.order_id
+ JOIN public.vendor_orders child ON child.id=i.vendor_order_id AND child.order_id=o.id
+ WHERE i.id=p_item AND o.user_id=p_actor AND o.checkout_session_id IS NOT NULL AND child.status='delivered' AND i.cancelled_at IS NULL
+ FOR UPDATE OF i;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF EXISTS(SELECT 1 FROM public.return_items ri JOIN public.return_requests r ON r.id=ri.return_request_id
+  WHERE ri.order_item_id=p_item AND r.status<>'rejected') THEN RAISE EXCEPTION 'A return exists for this purchase line.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO received FROM public.studio_procurement_receipts WHERE order_item_id=p_item;
+ IF FOUND THEN
+   IF received.business_id<>business OR received.stock_id<>p_stock THEN RAISE EXCEPTION 'This item has already been received into inventory.' USING ERRCODE='TP409'; END IF;
+   RETURN jsonb_build_object('id',p_item,'quantity',received.quantity::text);
+ END IF;
+ SELECT * INTO stock FROM public.tailor_inventory WHERE id=p_stock AND tailor_business_id=business FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ unit:=CASE source.commerce_snapshot->>'inventory_unit' WHEN 'meter' THEN 'meters' ELSE source.commerce_snapshot->>'inventory_unit' END;
+ qty:=source.stock_quantity;
+ IF qty IS NULL OR qty<=0 OR qty<>round(qty,3) OR unit IS DISTINCT FROM stock.unit OR
+    (stock.unit IN ('piece','pack','spool','set','cone','roll','box') AND mod(qty,1)<>0) THEN RAISE EXCEPTION 'The item unit cannot enter this stock item.' USING ERRCODE='TP409'; END IF;
+ cost:=source.line_total_minor;
+ INSERT INTO public.studio_procurement_receipts VALUES(p_item,business,p_stock,qty,cost,p_actor,now());
+ UPDATE public.tailor_inventory SET avg_cost_minor=round((qty_on_hand*avg_cost_minor+cost)/(qty_on_hand+qty))::bigint,
+  qty_on_hand=qty_on_hand+qty WHERE id=p_stock;
+ INSERT INTO public.tailor_inventory_movements(tailor_inventory_id,movement_type,delta_qty,cost_minor,notes,recorded_by)
+ VALUES(p_stock,'purchase',qty,cost,'Delivered marketplace item',p_actor);
+ PERFORM public.identity_audit(p_actor,'studio.procurement.received','order_item',p_item,p_request);
+ RETURN jsonb_build_object('id',p_item,'quantity',qty::text);
+END $$;
+
+CREATE FUNCTION public.studio_record_receipt(p_actor uuid,p_org uuid,p_order uuid,p_key uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; o public.tailoring_orders; receipt public.studio_receipts; rid uuid; paid bigint; active_total bigint;
+ amount bigint:=(p->>'amountMinor')::bigint; method text:=p->>'method'; account text; cached jsonb; scope text;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.finance');scope:='studio.receipt:'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('orderId',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=business AND confirmed_at IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p->>'reversalId' IS NOT NULL THEN
+  SELECT * INTO receipt FROM public.studio_receipts WHERE id=(p->>'reversalId')::uuid AND order_id=p_order FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF receipt.reversed_at IS NOT NULL THEN RAISE EXCEPTION 'This receipt has been reversed.' USING ERRCODE='TP409'; END IF;
+  UPDATE public.studio_receipts SET reversed_by=p_actor,reversed_at=now(),reversal_reason=p->>'reason' WHERE id=receipt.id;
+  account:=CASE WHEN receipt.method='cash' THEN 'studio_cash' ELSE 'studio_bank' END;
+  PERFORM public.commerce_post_ledger('studio_reversal',receipt.id,receipt.amount_minor,'customer_receivable',account,p_actor,p_org);
+  rid:=receipt.id;
+ ELSE
+  IF o.status='cancelled' THEN RAISE EXCEPTION 'This order is cancelled.' USING ERRCODE='TP409'; END IF;
+  SELECT COALESCE(sum(amount_minor),0) INTO paid FROM public.studio_receipts WHERE order_id=o.id AND reversed_at IS NULL;
+  SELECT COALESCE(sum((pricing_snapshot->>'totalMinor')::bigint),0) INTO active_total FROM public.tailoring_order_items
+    WHERE tailoring_order_id=o.id AND item_status<>'cancelled';
+  IF amount<=0 OR o.advance_paid_minor+paid+amount>active_total THEN RAISE EXCEPTION 'Amount exceeds the remaining balance.' USING ERRCODE='TP409'; END IF;
+  INSERT INTO public.studio_receipts(order_id,amount_minor,method,external_reference,recorded_by)
+  VALUES(o.id,amount,method,p->>'reference',p_actor) RETURNING id INTO rid;
+  account:=CASE WHEN method='cash' THEN 'studio_cash' ELSE 'studio_bank' END;
+  PERFORM public.commerce_post_ledger('studio_receipt',rid,amount,account,'customer_receivable',p_actor,p_org);
+ END IF;
+ PERFORM public.identity_audit(p_actor,'studio.receipt.recorded','studio_receipt',rid,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',rid,'verification','manual'));
+END $$;
+
+CREATE TRIGGER studio_stock_events_immutable BEFORE UPDATE OR DELETE ON public.tailor_inventory_movements
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TRIGGER studio_material_events_immutable BEFORE UPDATE OR DELETE ON public.studio_material_events
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+DO $$
+DECLARE entity text;
+BEGIN
+ FOREACH entity IN ARRAY ARRAY['tailor_inventory','tailor_inventory_movements','studio_material_allocations','studio_customer_materials',
+  'studio_custody_allocations','studio_material_events','studio_procurement_receipts','studio_receipts','business_expenses'] LOOP
+  EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',entity);
+  EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC,anon,authenticated',entity);
+  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN EXECUTE format('GRANT SELECT ON public.%I TO tailorpath_api',entity); END IF;
+ END LOOP;
+END $$;
+REVOKE ALL ON FUNCTION public.studio_stock_create(uuid,uuid,jsonb,text),public.studio_stock_move(uuid,uuid,uuid,uuid,jsonb,text),
+ public.studio_custody(uuid,uuid,uuid,uuid,jsonb,text),public.studio_procure(uuid,uuid,uuid,uuid,text),
+ public.studio_record_receipt(uuid,uuid,uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.studio_stock_create(uuid,uuid,jsonb,text),public.studio_stock_move(uuid,uuid,uuid,uuid,jsonb,text),
+   public.studio_custody(uuid,uuid,uuid,uuid,jsonb,text),public.studio_procure(uuid,uuid,uuid,uuid,text),
+   public.studio_record_receipt(uuid,uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0035_studio_materials_and_finance.sql
+
+-- >>> BEGIN MIGRATION: 0036_studio_operations.sql
+INSERT INTO public.garment_types (code, name, category, default_base_price_minor) VALUES
+  ('blouse', 'Women''s Blouse', 'womens', 85000),
+  ('kurti', 'Kurti / Kameez', 'womens', 95000),
+  ('salwar', 'Salwar / Churidar', 'womens', 65000),
+  ('lehenga', 'Lehenga & Choli', 'womens', 350000),
+  ('shirt', 'Tailored Formal Shirt', 'mens', 75000),
+  ('trouser', 'Formal Trouser', 'mens', 90000),
+  ('uniform_set', 'School / Institutional Uniform Set', 'uniform', 60000)
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO public.measurement_templates (id, tailor_business_id, garment_type_id, name, fields, unit, is_system)
+SELECT
+  '22222222-2222-4222-8222-222222222001'::uuid,
+  NULL,
+  gt.id,
+  'Standard Indian Saree Blouse',
+  '[
+    {"key": "blouse_length", "label": "Blouse Length", "min": 11, "max": 20, "required": true},
+    {"key": "upper_chest", "label": "Upper Chest", "min": 28, "max": 52, "required": true},
+    {"key": "full_bust", "label": "Full Bust", "min": 28, "max": 54, "required": true},
+    {"key": "waist", "label": "Waist", "min": 22, "max": 48, "required": true},
+    {"key": "shoulder", "label": "Shoulder", "min": 12, "max": 19, "required": true},
+    {"key": "armhole", "label": "Armhole", "min": 13, "max": 24, "required": true},
+    {"key": "sleeve_length", "label": "Sleeve Length", "min": 3, "max": 24, "required": true},
+    {"key": "sleeve_round", "label": "Sleeve Round", "min": 8, "max": 20, "required": true},
+    {"key": "front_neck_depth", "label": "Front Neck Depth", "min": 4, "max": 10, "required": true},
+    {"key": "back_neck_depth", "label": "Back Neck Depth", "min": 3, "max": 13, "required": true},
+    {"key": "apex_point", "label": "Shoulder to Apex", "min": 8, "max": 14, "required": true}
+  ]'::jsonb,
+  'in',
+  true
+FROM public.garment_types gt WHERE gt.code = 'blouse'
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.garment_types(code,name,category)
+ VALUES ('saree_fall','Saree fall and edging','alteration'),('dress','Dress','womens'),('alteration','Alteration','alteration')
+ ON CONFLICT(code) DO NOTHING;
+
+WITH templates(code,fields) AS (VALUES
+ ('kurti','Chest,Waist,Hip,Shoulder,Sleeve length,Armhole,Garment length'),
+ ('shirt','Chest,Waist,Neck,Shoulder,Sleeve length,Cuff,Garment length'),
+ ('trouser','Waist,Hip,Thigh,Knee,Inseam,Outseam,Ankle'),
+ ('salwar','Waist,Hip,Thigh,Inseam,Outseam,Ankle'),
+ ('lehenga','Waist,Hip,Skirt length'),
+ ('dress','Bust,Waist,Hip,Shoulder,Armhole,Dress length'),
+ ('uniform_set','Chest,Waist,Hip,Shoulder,Garment length'),
+ ('alteration','Current length,Target length'),
+ ('saree_fall','Fall length,Fall width'))
+INSERT INTO public.measurement_templates(garment_type_id,name,fields,unit,is_system)
+SELECT g.id,g.name||' standard',(
+ SELECT jsonb_agg(jsonb_build_object('key',replace(lower(f.label),' ','_'),'label',f.label,'required',true,'min',0.25,'max',250)
+ ORDER BY f.position) FROM unnest(string_to_array(t.fields,',')) WITH ORDINALITY f(label,position)
+),'in',true FROM templates t JOIN public.garment_types g ON g.code=t.code
+WHERE NOT EXISTS(SELECT 1 FROM public.measurement_templates m WHERE m.garment_type_id=g.id AND m.is_system);
+
+ALTER TABLE public.appointments ADD COLUMN duration_minutes int NOT NULL DEFAULT 30 CHECK(duration_minutes BETWEEN 5 AND 240),
+ ADD COLUMN version int NOT NULL DEFAULT 1;
+CREATE INDEX studio_appointment_calendar ON public.appointments(tailor_business_id,scheduled_at,id) WHERE status='scheduled';
+CREATE INDEX studio_staff_user ON public.tailor_staff(tailor_business_id,user_id) WHERE user_id IS NOT NULL;
+
+CREATE FUNCTION public.studio_save_operation(p_actor uuid,p_org uuid,p_type text,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; permission text; target uuid:=(p->>'id')::uuid; customer uuid:=(p->>'customerId')::uuid;
+ linked_user uuid:=(p->>'userId')::uuid; linked_order uuid:=(p->>'orderId')::uuid; starts timestamptz;
+ minutes int; saved uuid; scope text; cached jsonb;
+BEGIN
+ permission:=CASE p_type WHEN 'staff' THEN 'assignments' WHEN 'appointment' THEN 'calendar' WHEN 'expense' THEN 'finance'
+    WHEN 'price' THEN 'settings' WHEN 'design' THEN 'designs' ELSE NULL END;
+ IF permission IS NULL THEN RAISE invalid_parameter_value; END IF;
+ business:=public.studio_business(p_actor,p_org,'studio.'||permission);
+ IF business IS NULL THEN RAISE EXCEPTION 'Set up this Studio first.' USING ERRCODE='TP409'; END IF;
+ scope:='studio.'||p_type||':'||p_org;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p);
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF p_type='staff' THEN
+   IF linked_user IS NOT NULL AND NOT public.app_is_org_member(linked_user,p_org) THEN RAISE insufficient_privilege; END IF;
+   IF target IS NULL THEN
+     INSERT INTO public.tailor_staff(tailor_business_id,user_id,staff_name,role_title) VALUES(business,linked_user,p->>'name',p->>'role') RETURNING id INTO saved;
+   ELSE
+     UPDATE public.tailor_staff SET is_active=(p->>'active')::boolean WHERE id=target AND tailor_business_id=business RETURNING id INTO saved;
+   END IF;
+ ELSIF p_type='appointment' THEN
+   PERFORM 1 FROM public.tailor_businesses WHERE id=business FOR UPDATE;
+   IF target IS NULL THEN
+     IF NOT EXISTS(SELECT 1 FROM public.tailor_customers WHERE id=customer AND tailor_business_id=business AND deleted_at IS NULL) THEN RETURN NULL; END IF;
+     IF linked_order IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.tailoring_orders WHERE id=linked_order AND tailor_business_id=business AND tailor_customer_id=customer) THEN RETURN NULL; END IF;
+     starts:=(p->>'startsAt')::timestamptz;minutes:=(p->>'minutes')::int;
+     IF EXISTS(SELECT 1 FROM public.appointments a WHERE a.tailor_business_id=business AND a.status='scheduled'
+       AND a.scheduled_at<starts+make_interval(mins=>minutes) AND a.scheduled_at+make_interval(mins=>a.duration_minutes)>starts) THEN
+       RAISE EXCEPTION 'This appointment overlaps the studio calendar.' USING ERRCODE='TP409';
+     END IF;
+     INSERT INTO public.appointments(tailor_business_id,tailor_customer_id,tailoring_order_id,appointment_type,scheduled_at,duration_minutes,notes)
+       VALUES(business,customer,linked_order,p->>'type',starts,minutes,p->>'notes') RETURNING id INTO saved;
+   ELSE
+     UPDATE public.appointments SET status=p->>'status',version=version+1
+      WHERE id=target AND tailor_business_id=business AND status='scheduled' AND version=(p->>'version')::int RETURNING id INTO saved;
+     IF NOT FOUND AND EXISTS(SELECT 1 FROM public.appointments WHERE id=target AND tailor_business_id=business) THEN
+       RAISE EXCEPTION 'Appointment changed. Refresh the calendar.' USING ERRCODE='TP409';
+     END IF;
+   END IF;
+ ELSIF p_type='expense' THEN
+   IF linked_order IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.tailoring_orders WHERE id=linked_order AND tailor_business_id=business) THEN RETURN NULL; END IF;
+   INSERT INTO public.business_expenses(tailor_business_id,category,amount_minor,expense_date,description,recorded_by,order_id,paid)
+    VALUES(business,p->>'category',(p->>'amountMinor')::bigint,(p->>'date')::date,p->>'description',p_actor,linked_order,(p->>'paid')::boolean) RETURNING id INTO saved;
+ ELSIF p_type='price' THEN
+   INSERT INTO public.studio_price_list(business_id,garment_type_id,unit_price_minor)
+   SELECT business,g.id,(p->>'amountMinor')::bigint FROM public.garment_types g WHERE g.id=(p->>'garmentTypeId')::uuid AND g.is_active
+   ON CONFLICT(business_id,garment_type_id) DO UPDATE SET unit_price_minor=EXCLUDED.unit_price_minor RETURNING garment_type_id INTO saved;
+ ELSIF p_type='design' THEN
+   IF target IS NULL THEN
+    INSERT INTO public.studio_designs(business_id,name,description,garment_type_id)
+     VALUES(business,p->>'name',p->>'description',(p->>'garmentTypeId')::uuid) RETURNING id INTO saved;
+   ELSE
+    UPDATE public.studio_designs SET archived_at=now() WHERE id=target AND business_id=business AND archived_at IS NULL RETURNING id INTO saved;
+   END IF;
+ END IF;
+ IF saved IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'studio.'||p_type||'.saved','tailor_studio',saved,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved));
+END $$;
+
+CREATE FUNCTION public.studio_finance_summary(p_actor uuid,p_org uuid,p_start date,p_end date)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; delivered bigint; expenses bigint; receipts bigint; reversed bigint; outstanding bigint;
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.finance');
+ SELECT COALESCE(sum((g.pricing_snapshot->>'totalMinor')::bigint),0) INTO delivered
+ FROM public.tailoring_order_items g JOIN public.tailoring_orders o ON o.id=g.tailoring_order_id
+ WHERE o.tailor_business_id=business AND g.item_status='delivered' AND EXISTS(
+  SELECT 1 FROM public.studio_garment_events e WHERE e.garment_id=g.id AND e.new_stage='delivered'
+   AND (e.created_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN p_start AND p_end);
+ SELECT COALESCE(sum(amount_minor),0) INTO expenses FROM public.business_expenses
+ WHERE tailor_business_id=business AND paid AND archived_at IS NULL AND expense_date BETWEEN p_start AND p_end;
+ SELECT COALESCE(sum(r.amount_minor) FILTER(WHERE (r.recorded_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN p_start AND p_end),0),
+        COALESCE(sum(r.amount_minor) FILTER(WHERE (r.reversed_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN p_start AND p_end),0)
+ INTO receipts,reversed FROM public.studio_receipts r JOIN public.tailoring_orders o ON o.id=r.order_id WHERE o.tailor_business_id=business;
+ SELECT COALESCE(sum(GREATEST(lines.amount-COALESCE(pay.amount,0)-o.advance_paid_minor,0)),0) INTO outstanding
+ FROM public.tailoring_orders o JOIN LATERAL (
+   SELECT COALESCE(sum((g.pricing_snapshot->>'totalMinor')::bigint),0) amount FROM public.tailoring_order_items g WHERE g.tailoring_order_id=o.id AND g.item_status<>'cancelled'
+ ) lines ON true LEFT JOIN LATERAL (
+   SELECT sum(r.amount_minor) amount FROM public.studio_receipts r WHERE r.order_id=o.id AND r.reversed_at IS NULL
+ ) pay ON true WHERE o.tailor_business_id=business AND o.confirmed_at IS NOT NULL AND o.status<>'cancelled';
+ RETURN jsonb_build_object('deliveredMinor',delivered::text,'cashReceivedMinor',receipts::text,'reversedMinor',reversed::text,
+   'paidExpensesMinor',expenses::text,'outstandingMinor',outstanding::text,'profitMinor',NULL,'profitStatus','incomplete','currency','INR');
+END $$;
+
+ALTER TABLE public.appointments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.appointments FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.studio_save_operation(uuid,uuid,text,uuid,jsonb,text),
+ public.studio_finance_summary(uuid,uuid,date,date) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.appointments TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.studio_save_operation(uuid,uuid,text,uuid,jsonb,text),
+   public.studio_finance_summary(uuid,uuid,date,date) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0036_studio_operations.sql
+
+-- >>> BEGIN MIGRATION: 0037_studio_private_documents.sql
+CREATE TABLE public.studio_documents (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ business_id uuid NOT NULL REFERENCES public.tailor_businesses(id) ON DELETE RESTRICT,
+ order_id uuid NOT NULL REFERENCES public.tailoring_orders(id) ON DELETE RESTRICT,
+ sequence int NOT NULL CHECK(sequence>0),number text NOT NULL,
+ kind text NOT NULL CHECK(kind IN ('payment_receipt','order_statement','final_bill')),
+ document_key text NOT NULL,status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','ready')),
+ snapshot jsonb NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),ready_at timestamptz,
+ storage_path text GENERATED ALWAYS AS ('studio/'||business_id::text||'/'||id::text||'.pdf') STORED,
+ UNIQUE(business_id,sequence),UNIQUE(order_id,kind,document_key)
+);
+CREATE INDEX studio_documents_order ON public.studio_documents(business_id,order_id,id);
+ALTER TABLE public.studio_documents ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.studio_documents FROM PUBLIC,anon,authenticated;
+CREATE TRIGGER studio_document_immutable BEFORE UPDATE OR DELETE ON public.studio_documents
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_lock_issued_document();
+
+CREATE FUNCTION public.studio_issue_document(p_actor uuid,p_org uuid,p_order uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; o public.tailoring_orders; b public.tailor_businesses; dossier jsonb; d public.studio_documents;
+ r public.studio_receipts; doc_kind text:=p->>'kind'; token text; lines jsonb; payment jsonb;
+ total bigint; tax bigint; paid bigint; at_time timestamptz:=now();
+BEGIN
+ business:=public.studio_business(p_actor,p_org,'studio.finance');
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=business AND commercial_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF o.confirmed_at IS NULL OR o.status='cancelled' THEN RAISE EXCEPTION 'A confirmed order is required.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO b FROM public.tailor_businesses WHERE id=business FOR UPDATE;
+ IF doc_kind='final_bill' AND o.status NOT IN ('ready','delivered') THEN RAISE EXCEPTION 'Every garment must be ready or delivered before issuing the final bill.' USING ERRCODE='TP409'; END IF;
+ IF doc_kind='payment_receipt' THEN
+  SELECT * INTO r FROM public.studio_receipts WHERE id=(p->>'receiptId')::uuid AND order_id=o.id;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF r.reversed_at IS NOT NULL THEN RAISE EXCEPTION 'The payment was reversed.' USING ERRCODE='TP409'; END IF;
+  token:=r.id::text;
+ END IF;
+ SELECT COALESCE(jsonb_agg(jsonb_build_object('description',title,'quantity',quantity,'totalMinor',pricing_snapshot->>'totalMinor',
+  'baseMinor',pricing_snapshot->>'baseMinor','additionsMinor',pricing_snapshot->>'additionsMinor','discountMinor',pricing_snapshot->>'discountMinor',
+  'taxMinor',pricing_snapshot->>'taxMinor') ORDER BY created_at,id),'[]'),
+  COALESCE(sum((pricing_snapshot->>'totalMinor')::bigint),0),COALESCE(sum((pricing_snapshot->>'taxMinor')::bigint),0)
+ INTO lines,total,tax FROM public.tailoring_order_items WHERE tailoring_order_id=o.id AND item_status<>'cancelled';
+ SELECT COALESCE(jsonb_agg(jsonb_build_object('amountMinor',amount_minor::text,'method',method,'reference',external_reference,
+   'date',recorded_at,'reversedAt',reversed_at) ORDER BY recorded_at DESC,id DESC),'[]'),
+   COALESCE(sum(amount_minor) FILTER(WHERE reversed_at IS NULL),0)
+ INTO payment,paid FROM public.studio_receipts WHERE order_id=o.id;
+ paid:=paid+o.advance_paid_minor;
+ dossier:=jsonb_build_object('business',b.business_name,'city',b.city,'pin',trim(b.pin_code),'orderNumber',o.order_number,
+  'customer',(SELECT full_name FROM public.tailor_customers WHERE id=o.tailor_customer_id),'dueAt',o.delivery_due_at,
+  'lines',lines,'totalMinor',total::text,'taxMinor',tax::text,'recordedMinor',paid::text,
+  'outstandingMinor',GREATEST(total-paid,0)::text,'payments',payment,'kind',doc_kind,
+  'receipt',CASE WHEN r.id IS NOT NULL THEN jsonb_build_object('id',r.id,'amountMinor',r.amount_minor::text,'method',r.method,'reference',r.external_reference,'date',r.recorded_at) END);
+ token:=COALESCE(token,CASE WHEN doc_kind='final_bill' THEN 'final' ELSE encode(sha256(convert_to(dossier::text,'UTF8')),'hex') END);
+ SELECT * INTO d FROM public.studio_documents WHERE order_id=o.id AND kind=doc_kind AND document_key=token;
+ IF FOUND THEN RETURN jsonb_build_object('id',d.id,'number',d.number,'status',d.status); END IF;
+ INSERT INTO public.studio_documents(business_id,order_id,sequence,number,kind,document_key,snapshot)
+ VALUES(business,o.id,b.next_invoice_seq,b.invoice_prefix||'-'||b.next_invoice_seq::text,doc_kind,token,dossier||jsonb_build_object('issuedAt',at_time))
+ RETURNING * INTO d;
+ UPDATE public.tailor_businesses SET next_invoice_seq=next_invoice_seq+1 WHERE id=business;
+ INSERT INTO public.background_jobs(job_type,payload) VALUES('studio.publish_document',jsonb_build_object('documentId',d.id));
+ PERFORM public.identity_audit(p_actor,'studio.document.issued','studio_document',d.id,p_request);
+ RETURN jsonb_build_object('id',d.id,'number',d.number,'status',d.status);
+END $$;
+
+CREATE FUNCTION public.studio_document_job(p_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT snapshot||jsonb_build_object('path',storage_path,'number',number) FROM public.studio_documents WHERE id=p_id AND status='queued'
+$$;
+CREATE FUNCTION public.studio_document_published(p_id uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ UPDATE public.studio_documents SET status='ready',ready_at=now() WHERE id=p_id AND status='queued'
+$$;
+REVOKE ALL ON FUNCTION public.studio_issue_document(uuid,uuid,uuid,jsonb,text),public.studio_document_job(uuid),
+ public.studio_document_published(uuid) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.studio_documents TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.studio_issue_document(uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.studio_document_job(uuid),public.studio_document_published(uuid) TO tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0037_studio_private_documents.sql
+
+-- >>> BEGIN MIGRATION: 0038_studio_quotes.sql
+CREATE TABLE public.studio_quotes (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ order_id uuid NOT NULL REFERENCES public.tailoring_orders(id) ON DELETE RESTRICT,
+ version int NOT NULL CHECK(version>0),
+ status text NOT NULL CHECK(status IN ('draft','shared','accepted','rejected','superseded','converted')),
+ terms text NOT NULL,valid_until timestamptz NOT NULL,snapshot jsonb NOT NULL,
+ approval_note text,created_by uuid NOT NULL REFERENCES public.profiles(id),created_at timestamptz NOT NULL DEFAULT now(),
+ approved_at timestamptz,UNIQUE(order_id,version)
+);
+CREATE INDEX studio_quote_order ON public.studio_quotes(order_id,version DESC);
+ALTER TABLE public.studio_quotes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.studio_quotes FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.studio_guard_quote() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF TG_OP='DELETE' OR (to_jsonb(NEW)-'status'-'approved_at'-'approval_note')<>(to_jsonb(OLD)-'status'-'approved_at'-'approval_note')
+ THEN RAISE EXCEPTION 'Quotation versions are immutable.' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER studio_quote_snapshot_immutable BEFORE UPDATE OR DELETE ON public.studio_quotes
+ FOR EACH ROW EXECUTE FUNCTION public.studio_guard_quote();
+
+CREATE FUNCTION public.studio_quote_command(p_actor uuid,p_org uuid,p_order uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; o public.tailoring_orders; q public.studio_quotes; verb text:=p->>'action'; duration int;
+ scope text:='studio.quote:'||p_org; cached jsonb;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.orders');
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('orderId',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=b AND commercial_snapshot IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF o.status<>'draft' THEN RAISE EXCEPTION 'Quotations belong to an unconfirmed order.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO q FROM public.studio_quotes WHERE order_id=o.id ORDER BY version DESC LIMIT 1 FOR UPDATE;
+ IF verb='create' THEN
+   IF q.status IN ('accepted','converted') THEN
+     RAISE EXCEPTION 'An accepted quotation is locked.' USING ERRCODE='TP409'; END IF;
+   IF q.status IN ('draft','shared') THEN UPDATE public.studio_quotes SET status='superseded' WHERE id=q.id; END IF;
+   duration:=(p->>'validDays')::int;
+   INSERT INTO public.studio_quotes(order_id,version,status,terms,valid_until,created_by,snapshot) VALUES
+    (o.id,COALESCE(q.version,0)+1,'draft',p->>'terms',now()+make_interval(days=>duration),p_actor,
+     o.commercial_snapshot||jsonb_build_object('dueAt',o.delivery_due_at,'customerId',o.tailor_customer_id,
+       'customer',(SELECT full_name FROM public.tailor_customers WHERE id=o.tailor_customer_id),'garments',
+       (SELECT jsonb_agg(jsonb_build_object('id',g.id,'title',g.title,'quantity',g.quantity,'pricing',g.pricing_snapshot) ORDER BY g.created_at,g.id)
+        FROM public.tailoring_order_items g WHERE g.tailoring_order_id=o.id))) RETURNING * INTO q;
+ ELSE
+   IF q.id IS DISTINCT FROM (p->>'quoteId')::uuid OR q.version IS DISTINCT FROM (p->>'version')::int OR q.valid_until<=now() THEN
+     RAISE EXCEPTION 'This quotation changed or expired.' USING ERRCODE='TP409'; END IF;
+   IF verb='share' AND q.status='draft' THEN
+     UPDATE public.studio_quotes SET status='shared' WHERE id=q.id RETURNING * INTO q;
+   ELSIF verb IN ('accept','reject') AND q.status='shared' THEN
+     UPDATE public.studio_quotes SET status=CASE WHEN verb='accept' THEN 'accepted' ELSE 'rejected' END,
+       approval_note=p->>'note',approved_at=CASE WHEN verb='accept' THEN now() END WHERE id=q.id RETURNING * INTO q;
+   ELSE RAISE EXCEPTION 'This quotation action is unavailable.' USING ERRCODE='TP409'; END IF;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'studio.quote.'||verb,'studio_quote',q.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',q.id,'version',q.version,'status',q.status));
+END $$;
+
+CREATE FUNCTION public.studio_require_accepted_quote() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE q public.studio_quotes;
+BEGIN
+ IF OLD.status<>'draft' OR NEW.status<>'confirmed' THEN RETURN NEW; END IF;
+ SELECT * INTO q FROM public.studio_quotes WHERE order_id=NEW.id ORDER BY version DESC LIMIT 1 FOR UPDATE;
+ IF NOT FOUND THEN RETURN NEW; END IF;
+ IF q.status<>'accepted' THEN RAISE EXCEPTION 'Record approval of the latest quotation before confirming.' USING ERRCODE='TP409'; END IF;
+ IF (q.snapshot->>'totalMinor')::bigint<>NEW.total_amount_minor THEN RAISE EXCEPTION 'The draft price changed from the approved quotation.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.studio_quotes SET status='converted' WHERE id=q.id;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER studio_confirm_quotation BEFORE UPDATE OF status ON public.tailoring_orders
+ FOR EACH ROW WHEN(OLD.commercial_snapshot IS NOT NULL) EXECUTE FUNCTION public.studio_require_accepted_quote();
+
+REVOKE ALL ON FUNCTION public.studio_guard_quote(),public.studio_quote_command(uuid,uuid,uuid,uuid,jsonb,text),
+ public.studio_require_accepted_quote() FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.studio_quotes TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.studio_quote_command(uuid,uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0038_studio_quotes.sql
+
+-- >>> BEGIN MIGRATION: 0039_studio_alerts.sql
+CREATE INDEX studio_trial_reminders ON public.appointments(scheduled_at,id) WHERE status='scheduled' AND appointment_type='trial';
+CREATE INDEX studio_overdue_reminders ON public.tailoring_orders(delivery_due_at,id) WHERE status NOT IN ('draft','cancelled','delivered') AND commercial_snapshot IS NOT NULL;
+CREATE TABLE public.studio_alerts (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ business_id uuid NOT NULL REFERENCES public.tailor_businesses(id) ON DELETE RESTRICT,
+ kind text NOT NULL CHECK(kind IN ('trial_soon','order_overdue','low_stock')),
+ resource_id uuid NOT NULL,occurrence text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(kind,resource_id,occurrence)
+);
+CREATE INDEX studio_alerts_business ON public.studio_alerts(business_id,created_at DESC,id);
+ALTER TABLE public.studio_alerts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.studio_alerts FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.studio_staff_notice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE recipient uuid; organization uuid;
+BEGIN
+ IF NEW.garment_id IS NULL THEN RETURN NEW; END IF;
+ SELECT s.user_id,b.organization_id INTO recipient,organization FROM public.tailor_staff s
+ JOIN public.tailor_businesses b ON b.id=s.tailor_business_id WHERE s.id=NEW.staff_id AND s.is_active;
+ IF recipient IS NOT NULL AND public.app_is_org_member(recipient,organization)
+  AND COALESCE((SELECT studio_reminders FROM public.notification_preferences WHERE user_id=recipient),true) THEN
+  INSERT INTO public.notifications(user_id,category,title,body,deep_link)
+  VALUES(recipient,'studio','A Studio task was assigned','Open the appropriate Studio workspace to review your assignments.','/identity/workspaces');
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER studio_staff_assignment_notice AFTER INSERT ON public.staff_assignments
+ FOR EACH ROW EXECUTE FUNCTION public.studio_staff_notice();
+
+CREATE FUNCTION public.studio_collect_alerts() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ INSERT INTO public.studio_alerts(business_id,kind,resource_id,occurrence)
+ SELECT candidates.business_id,candidates.kind,candidates.id,candidates.occurrence FROM (
+  SELECT a.tailor_business_id AS business_id,'trial_soon' AS kind,a.id,extract(epoch FROM a.scheduled_at)::text AS occurrence
+   FROM public.appointments a WHERE a.status='scheduled' AND a.appointment_type='trial' AND a.scheduled_at BETWEEN now() AND now()+interval '24 hours'
+  UNION ALL
+  SELECT o.tailor_business_id,'order_overdue',o.id,extract(epoch FROM o.delivery_due_at)::text
+   FROM public.tailoring_orders o WHERE o.delivery_due_at<now() AND o.status NOT IN ('draft','cancelled','delivered') AND o.commercial_snapshot IS NOT NULL
+  UNION ALL
+  SELECT i.tailor_business_id,'low_stock',i.id,(now() AT TIME ZONE 'Asia/Kolkata')::date::text
+   FROM public.tailor_inventory i WHERE i.qty_on_hand-i.reserved_qty<=i.reorder_level
+ ) candidates JOIN public.tailor_businesses t ON t.id=candidates.business_id JOIN public.organizations o ON o.id=t.organization_id
+ WHERE o.is_active AND o.verification_status='approved' AND COALESCE((t.studio_settings->>'internalAlerts')::boolean,true)
+ ON CONFLICT(kind,resource_id,occurrence) DO NOTHING;
+END $$;
+
+REVOKE ALL ON FUNCTION public.studio_staff_notice(),public.studio_collect_alerts() FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN GRANT SELECT ON public.studio_alerts TO tailorpath_api; END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN GRANT EXECUTE ON FUNCTION public.studio_collect_alerts() TO tailorpath_worker; END IF;
+END $$;
+-- <<< END MIGRATION: 0039_studio_alerts.sql
+
+-- >>> BEGIN MIGRATION: 0040_studio_design_references.sql
+CREATE FUNCTION public.studio_design_reference(p_actor uuid,p_org uuid,p_design uuid,p_media uuid,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; d public.studio_designs; path text;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.designs');
+ SELECT * INTO d FROM public.studio_designs WHERE id=p_design AND business_id=b AND archived_at IS NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF d.reference_path IS NOT NULL THEN RAISE EXCEPTION 'Create a new design version to add a different reference.' USING ERRCODE='TP409'; END IF;
+ path:='studio-design/'||b::text||'/'||p_design::text||'/'||p_media::text;
+ UPDATE public.studio_designs SET reference_path=path WHERE id=p_design;
+ PERFORM public.identity_audit(p_actor,'studio.design.reference_added','studio_design',p_design,p_request);
+ RETURN jsonb_build_object('id',p_design,'hasReference',true);
+END $$;
+REVOKE ALL ON FUNCTION public.studio_design_reference(uuid,uuid,uuid,uuid,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.studio_design_reference(uuid,uuid,uuid,uuid,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0040_studio_design_references.sql
+
+-- >>> BEGIN MIGRATION: 0041_service_late_capture_state.sql
+CREATE OR REPLACE FUNCTION public.commerce_apply_capture(p_order text,p_ref text,p_value bigint,p_currency text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE pay public.payments; b public.service_bookings; link public.service_payment_purposes; visit public.service_appointments;
+ saved public.service_capture_receipts; q public.service_quotes; use_capture boolean; capture uuid;
+BEGIN
+ IF p_ref IS NULL OR p_order IS NULL THEN RETURN 'mismatch'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended('razorpay.capture:'||p_ref,2305));
+ SELECT p.* INTO pay FROM public.payments p JOIN public.service_payment_purposes l ON l.payment_id=p.id
+  WHERE p.provider='razorpay' AND p.provider_order_id=p_order AND p.intent_state='ready';
+ SELECT * INTO saved FROM public.service_capture_receipts WHERE provider_payment_id=p_ref;
+ IF saved.provider_payment_id IS NOT NULL THEN
+   IF saved.provider_order_id<>p_order THEN
+    PERFORM public.commerce_exception('service-cross-order:'||p_ref,pay.id,COALESCE(pay.amount_minor,0),p_value,'Provider capture is associated with a different order.');
+    RETURN 'mismatch';
+   END IF;
+   RETURN CASE WHEN saved.applied THEN 'confirmed' ELSE 'reconciliation' END;
+ END IF;
+ IF pay.id IS NULL THEN RETURN public.commerce_apply_product_capture(p_order,p_ref,p_value,p_currency); END IF;
+ SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=pay.id;
+ SELECT * INTO b FROM public.service_bookings WHERE id=link.booking_id FOR UPDATE;
+ SELECT * INTO pay FROM public.payments WHERE id=pay.id FOR UPDATE;
+ SELECT * INTO link FROM public.service_payment_purposes WHERE payment_id=pay.id FOR UPDATE;
+ IF pay.amount_minor IS DISTINCT FROM p_value OR pay.currency IS DISTINCT FROM p_currency
+  OR EXISTS(SELECT 1 FROM public.commerce_captures WHERE provider_payment_id=p_ref) THEN
+  PERFORM public.commerce_exception('service-capture-mismatch:'||p_ref,pay.id,pay.amount_minor,p_value,'Provider reference, amount or currency differs from the service charge.');
+  RETURN 'mismatch';
+ END IF;
+ IF link.purpose='repair' THEN
+  SELECT * INTO q FROM public.service_quotes WHERE id=link.quote_id FOR UPDATE;
+  IF link.charge_state='pending' AND link.expires_at<=clock_timestamp() THEN PERFORM public.service_expire_quote_payment(q.id); END IF;
+  use_capture:=link.charge_state='pending' AND link.expires_at>clock_timestamp() AND b.status='quote_approved' AND q.status='approved';
+ ELSE
+  SELECT * INTO visit FROM public.service_appointments WHERE id=link.appointment_id FOR UPDATE;
+  IF visit.status='hold' AND visit.expires_at<=clock_timestamp() THEN PERFORM public.service_expire_appointment(visit.id); END IF;
+  use_capture:=link.charge_state='pending' AND b.status='awaiting_payment' AND visit.status='hold'
+    AND visit.expires_at>clock_timestamp() AND EXISTS(SELECT 1 FROM public.technicians t
+     WHERE t.id=visit.technician_id AND public.service_can_work(t.user_id,t.id));
+ END IF;
+ use_capture:=COALESCE(use_capture,false) AND pay.provider_payment_id IS NULL;
+ IF pay.provider_payment_id IS NULL THEN
+   UPDATE public.payments SET provider_payment_id=p_ref,status='captured',captured_at=now() WHERE id=pay.id RETURNING id INTO capture;
+   UPDATE public.service_payment_purposes SET charge_state=CASE WHEN use_capture THEN 'applied' ELSE 'reconciliation' END WHERE payment_id=pay.id;
+ ELSE
+   INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,provider_order_id,provider_payment_id,currency,amount_minor,status,captured_at)
+   VALUES(pay.payer_user_id,'service_booking',b.id,'razorpay',p_order,p_ref,p_currency,p_value,'captured',now()) RETURNING id INTO capture;
+ END IF;
+ INSERT INTO public.service_capture_receipts VALUES(p_ref,p_order,capture,b.id,use_capture,now());
+ PERFORM public.commerce_post_ledger('capture',capture,p_value,'escrow_holding','customer_receivable',b.customer_id,NULL);
+ IF NOT use_capture THEN
+   PERFORM public.commerce_exception('service-capture:'||p_ref,capture,p_value,p_value,'Service appointment expired or the commercial charge was already applied.');
+   PERFORM public.commerce_open_refund(capture,'service-capture:'||p_ref,p_value,'Service capture requires refund review',b.customer_id,NULL,NULL);
+   -- An expired hold can cancel the booking earlier in this transaction.
+   IF EXISTS(SELECT 1 FROM public.service_bookings WHERE id=b.id AND status='awaiting_payment') THEN
+     PERFORM public.service_set_state(b.id,'exception',NULL,'Captured payment requires rescheduling or refund review');
+   END IF;
+   PERFORM public.service_notify(b.id,b.customer_id,'service.payment.reconciliation','Payment under review','Service operations will review the payment before making a new appointment.');
+   RETURN 'reconciliation';
+ END IF;
+ IF link.purpose<>'repair' THEN PERFORM public.service_offer_appointment(b.id,visit.id,NULL); END IF;
+ PERFORM public.service_notify(b.id,b.customer_id,'service.payment.received','Service payment received','Open your booking to review the payment and appointment.');
+ RETURN 'confirmed';
+END $$;
+-- <<< END MIGRATION: 0041_service_late_capture_state.sql
+
+-- >>> BEGIN MIGRATION: 0042_cad_reference_projects.sql
+-- Keep the original CAD schema and preserve its historical project rows.
+UPDATE public.pattern_template_versions SET verification_status='experimental',verified_at=NULL,verified_by_pattern_maker=NULL
+WHERE template_id IN (SELECT id FROM public.pattern_templates WHERE code IN ('princess_blouse_v1','straight_kurti_v1','basic_sleeve_v1'))
+  AND verification_status='verified';
+
+INSERT INTO public.pattern_templates(code,name,garment_category,description)
+VALUES ('geometry_reference','Reference Panels','other','Analytic CAD evaluation fixture.')
+ON CONFLICT (code) DO NOTHING;
+INSERT INTO public.pattern_template_versions(template_id,version_number,canonical_unit,formula_spec_version,piece_definitions)
+SELECT id,1,'mm','geometry_reference@1','["curved_panel","straight_panel"]'::jsonb
+FROM public.pattern_templates WHERE code='geometry_reference' ON CONFLICT DO NOTHING;
+
+INSERT INTO public.permissions(code,domain,description)
+VALUES ('cad.projects.read','cad','Read CAD projects in the workspace'),
+       ('cad.projects.write','cad','Save CAD projects in the workspace')
+ON CONFLICT DO NOTHING;
+INSERT INTO public.organization_permissions(member_role,permission_code) VALUES
+ ('manager','cad.projects.read'),('manager','cad.projects.write'),
+ ('cutter','cad.projects.read'),('cutter','cad.projects.write')
+ON CONFLICT DO NOTHING;
+
+ALTER TABLE public.cad_projects DROP CONSTRAINT cad_projects_display_unit_check;
+ALTER TABLE public.cad_projects ADD CHECK(display_unit IN ('mm','cm','in'));
+ALTER TABLE public.cad_project_versions
+ ADD COLUMN parent_version_id uuid REFERENCES public.cad_project_versions(id),
+ ADD COLUMN engine_version text,
+ ADD COLUMN template_version_id uuid REFERENCES public.pattern_template_versions(id),
+ ADD COLUMN revision_content jsonb,
+ ADD COLUMN content_checksum text,
+ ADD CONSTRAINT cad_revision_content_valid CHECK (
+  revision_content IS NULL OR (
+   engine_version IS NOT NULL AND template_version_id IS NOT NULL AND content_checksum IS NOT NULL
+   AND content_checksum ~ '^[0-9a-f]{64}$'
+   AND jsonb_typeof(revision_content)='object' AND octet_length(revision_content::text)<=262144
+   AND revision_content#>>'{document,engineVersion}' IS NOT DISTINCT FROM engine_version
+   AND revision_content#>>'{document,unit}' IS NOT DISTINCT FROM 'mm'
+   AND revision_content#>>'{document,productionEligible}' IS NOT DISTINCT FROM 'false'
+  )
+ );
+CREATE TRIGGER cad_revision_immutable BEFORE UPDATE OR DELETE ON public.cad_project_versions
+ FOR EACH ROW WHEN(OLD.revision_content IS NOT NULL) EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE INDEX cad_business_project_cursor ON public.cad_projects(tailor_business_id,id) WHERE deleted_at IS NULL;
+CREATE INDEX cad_personal_project_cursor ON public.cad_projects(owner_user_id,id)
+ WHERE deleted_at IS NULL AND tailor_business_id IS NULL;
+
+ALTER TABLE public.cad_projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cad_project_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cad_pattern_pieces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cad_exports ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS cad_projects_owner_or_org ON public.cad_projects;
+REVOKE ALL ON public.cad_projects,public.cad_project_versions,public.cad_pattern_pieces,public.cad_exports
+ FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.cad_workspace(p_actor uuid,p_org uuid,p_permission text)
+RETURNS uuid LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid;
+BEGIN
+ IF p_org IS NULL THEN RETURN NULL; END IF;
+ business:=public.studio_business(p_actor,p_org,p_permission);
+ IF business IS NULL THEN RAISE insufficient_privilege; END IF;
+ RETURN business;
+END $$;
+
+CREATE FUNCTION public.cad_save_reference(p_actor uuid,p_org uuid,p_project uuid,p_parent uuid,p_key uuid,
+ p_request_body jsonb,p_revision jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; project public.cad_projects; parent public.cad_project_versions; result jsonb;
+ next_version int; template uuid; revision uuid; checksum text; scope text;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ scope:='cad.save.'||COALESCE(p_org::text,'personal')||'.'||COALESCE(p_project::text,'new');
+ result:=public.commerce_begin_command(p_actor,scope,p_key,p_request_body);
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ SELECT v.id INTO STRICT template FROM public.pattern_template_versions v JOIN public.pattern_templates t ON v.template_id=t.id
+ WHERE t.code='geometry_reference' AND t.is_active AND v.version_number=1 AND v.verification_status='experimental';
+ IF p_project IS NULL THEN
+  INSERT INTO public.cad_projects(owner_user_id,tailor_business_id,template_version_id,title,display_unit)
+  VALUES(p_actor,business,template,p_request_body->>'title','mm') RETURNING * INTO project;
+  next_version:=1;
+ ELSE
+  SELECT * INTO project FROM public.cad_projects p
+   WHERE p.id=p_project AND p.deleted_at IS NULL AND p.template_version_id=template
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO parent FROM public.cad_project_versions WHERE cad_project_id=project.id AND version_number=project.current_version;
+  IF parent.id IS DISTINCT FROM p_parent THEN
+   RAISE EXCEPTION 'The project changed. Reopen its latest revision before saving.' USING ERRCODE='TP409';
+  END IF;
+  next_version:=project.current_version+1;
+  UPDATE public.cad_projects SET current_version=next_version WHERE id=project.id;
+ END IF;
+ checksum:=encode(sha256(convert_to(p_revision::text,'UTF8')),'hex');
+ INSERT INTO public.cad_project_versions(cad_project_id,version_number,measurements_cm,adjustments,created_by,parent_version_id,
+  engine_version,template_version_id,revision_content,content_checksum)
+ VALUES(project.id,next_version,'{}','{}',p_actor,parent.id,p_revision#>>'{document,engineVersion}',template,p_revision,checksum)
+ RETURNING id INTO revision;
+ PERFORM public.identity_audit(p_actor,'cad.revision.saved','cad_project_version',revision,p_request_id);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object(
+  'id',project.id,'revisionId',revision,'checksum',checksum,'version',next_version));
+END $$;
+
+CREATE FUNCTION public.cad_archive_project(p_actor uuid,p_org uuid,p_project uuid,p_key uuid,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; result jsonb; scope text:='cad.archive.'||COALESCE(p_org::text,'personal')||'.'||p_project;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ result:=public.commerce_begin_command(p_actor,scope,p_key,'{}');
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ UPDATE public.cad_projects p SET deleted_at=now() WHERE p.id=p_project AND p.deleted_at IS NULL
+  AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'cad.project.archived','cad_project',p_project,p_request_id);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_project));
+END $$;
+
+REVOKE ALL ON FUNCTION public.cad_workspace(uuid,uuid,text),public.cad_save_reference(uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text),
+ public.cad_archive_project(uuid,uuid,uuid,uuid,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.cad_projects,public.cad_project_versions TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.cad_workspace(uuid,uuid,text),public.cad_save_reference(uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text),
+   public.cad_archive_project(uuid,uuid,uuid,uuid,text) TO tailorpath_api;
+  CREATE POLICY cad_projects_api ON public.cad_projects FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY cad_revisions_api ON public.cad_project_versions FOR SELECT TO tailorpath_api USING (true);
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0042_cad_reference_projects.sql
+
+-- >>> BEGIN MIGRATION: 0043_cad_processing.sql
+ALTER TABLE public.cad_exports
+ DROP CONSTRAINT cad_exports_export_format_check,
+ DROP CONSTRAINT cad_exports_status_check,
+ ADD CHECK(export_format IN ('pdf_a4_tiled','pdf_a3_tiled','pdf_full_scale','svg','dxf')),
+ ADD CHECK(status IN ('queued','processing','completed','failed','cancelled')),
+ ADD COLUMN job_settings jsonb,
+ ADD COLUMN queue_id uuid REFERENCES public.background_jobs(id),
+ ADD COLUMN artifact_metadata jsonb;
+
+CREATE TABLE public.cad_marker_jobs (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ revision_id uuid NOT NULL REFERENCES public.cad_project_versions(id),
+ requested_by uuid NOT NULL REFERENCES public.profiles(id),
+ settings jsonb NOT NULL,
+ status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','processing','completed','failed','cancelled')),
+ queue_id uuid REFERENCES public.background_jobs(id),
+ layout jsonb,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ completed_at timestamptz
+);
+ALTER TABLE public.cad_marker_jobs ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.cad_marker_jobs FROM PUBLIC,anon,authenticated;
+CREATE INDEX cad_exports_by_revision ON public.cad_exports(cad_project_version_id,id) WHERE job_settings IS NOT NULL;
+CREATE INDEX cad_pending_markers ON public.cad_marker_jobs(requested_by,status) WHERE status IN ('queued','processing');
+CREATE INDEX cad_pending_exports ON public.cad_exports(requested_by,status) WHERE job_settings IS NOT NULL AND status IN ('queued','processing');
+
+CREATE FUNCTION public.cad_enqueue(p_actor uuid,p_org uuid,p_project uuid,p_revision uuid,p_key uuid,p_kind text,p_settings jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; job uuid; queue uuid; cached jsonb; source jsonb; command_scope text;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF p_kind NOT IN ('marker','export') THEN RAISE invalid_parameter_value; END IF;
+ SELECT v.revision_content INTO source FROM public.cad_projects p JOIN public.cad_project_versions v ON v.cad_project_id=p.id
+ WHERE p.id=p_project AND p.deleted_at IS NULL AND v.id=p_revision AND v.revision_content IS NOT NULL
+  AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business) FOR SHARE OF p;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF source#>>'{document,geometryValid}' IS DISTINCT FROM 'true' THEN
+  RAISE EXCEPTION 'Resolve blocking pattern issues first.' USING ERRCODE='22023';
+ END IF;
+ IF p_kind='export' AND p_settings->>'purpose' IS DISTINCT FROM 'evaluation' THEN RAISE insufficient_privilege; END IF;
+ command_scope:='cad.'||p_kind||'.'||COALESCE(p_org::text,'personal')||'.'||p_project;
+ cached:=public.commerce_begin_command(p_actor,command_scope,p_key,jsonb_build_object('revisionId',p_revision,'settings',p_settings));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ -- Serialize the per-user queue limit across projects and both job types.
+ PERFORM 1 FROM public.profiles WHERE id=p_actor FOR UPDATE;
+ IF (SELECT count(*) FROM public.cad_marker_jobs j JOIN public.background_jobs q ON q.id=j.queue_id
+      WHERE j.requested_by=p_actor AND j.status IN ('queued','processing') AND q.status IN ('queued','retry','running')) +
+    (SELECT count(*) FROM public.cad_exports j JOIN public.background_jobs q ON q.id=j.queue_id
+      WHERE j.requested_by=p_actor AND j.job_settings IS NOT NULL AND j.status IN ('queued','processing') AND q.status IN ('queued','retry','running')) >= 6 THEN
+  RAISE EXCEPTION 'Wait for a CAD job to finish or cancel one before adding another.' USING ERRCODE='TP409';
+ END IF;
+ job:=gen_random_uuid();
+ INSERT INTO public.background_jobs(job_type,payload,max_attempts)
+ VALUES('cad.'||p_kind,jsonb_build_object('id',job),3) RETURNING id INTO queue;
+ IF p_kind='marker' THEN
+  INSERT INTO public.cad_marker_jobs(id,revision_id,requested_by,settings,queue_id) VALUES(job,p_revision,p_actor,p_settings,queue);
+ ELSE
+  INSERT INTO public.cad_exports(id,cad_project_version_id,requested_by,export_format,job_settings,queue_id)
+  VALUES(job,p_revision,p_actor,p_settings->>'format',p_settings,queue);
+ END IF;
+ PERFORM public.identity_audit(p_actor,'cad.'||p_kind||'.requested','cad_job',job,p_request_id);
+ RETURN public.commerce_end_command(p_actor,command_scope,p_key,jsonb_build_object('id',job,'status','queued'));
+END $$;
+
+CREATE FUNCTION public.cad_cancel_job(p_actor uuid,p_org uuid,p_job uuid,p_kind text,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; changed uuid;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF p_kind='marker' THEN
+  UPDATE public.cad_marker_jobs j SET status='cancelled',completed_at=now()
+  FROM public.cad_project_versions v JOIN public.cad_projects p ON p.id=v.cad_project_id
+  WHERE j.id=p_job AND j.revision_id=v.id AND j.status IN ('queued','processing','cancelled') AND p.deleted_at IS NULL
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+  RETURNING j.id INTO changed;
+ ELSE
+  UPDATE public.cad_exports j SET status='cancelled',completed_at=now()
+  FROM public.cad_project_versions v JOIN public.cad_projects p ON p.id=v.cad_project_id
+  WHERE j.id=p_job AND j.cad_project_version_id=v.id AND j.job_settings IS NOT NULL AND j.status IN ('queued','processing','cancelled') AND p.deleted_at IS NULL
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+  RETURNING j.id INTO changed;
+ END IF;
+ IF changed IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'cad.'||p_kind||'.cancelled','cad_job',changed,p_request_id);
+ RETURN jsonb_build_object('id',changed,'status','cancelled');
+END $$;
+
+CREATE FUNCTION public.cad_job_failed(p_queue uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.background_jobs WHERE id=p_queue AND job_type IN ('cad.marker','cad.export') AND status='dead_letter')
+$$;
+REVOKE ALL ON FUNCTION public.cad_job_failed(uuid) FROM PUBLIC,anon,authenticated;
+
+REVOKE ALL ON FUNCTION public.cad_enqueue(uuid,uuid,uuid,uuid,uuid,text,jsonb,text),public.cad_cancel_job(uuid,uuid,uuid,text,text)
+ FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.cad_marker_jobs,public.cad_exports TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.cad_job_failed(uuid),public.cad_enqueue(uuid,uuid,uuid,uuid,uuid,text,jsonb,text),
+   public.cad_cancel_job(uuid,uuid,uuid,text,text) TO tailorpath_api;
+  CREATE POLICY cad_marker_jobs_api ON public.cad_marker_jobs FOR ALL TO tailorpath_api USING (true) WITH CHECK (true);
+  CREATE POLICY cad_exports_api ON public.cad_exports FOR ALL TO tailorpath_api USING (true) WITH CHECK (true);
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT SELECT(id,deleted_at) ON public.cad_projects TO tailorpath_worker;
+  GRANT SELECT(id,cad_project_id,revision_content,content_checksum,created_at) ON public.cad_project_versions TO tailorpath_worker;
+  GRANT SELECT,UPDATE ON public.cad_marker_jobs,public.cad_exports TO tailorpath_worker;
+  CREATE POLICY cad_projects_worker ON public.cad_projects FOR SELECT TO tailorpath_worker USING (true);
+  CREATE POLICY cad_revisions_worker ON public.cad_project_versions FOR SELECT TO tailorpath_worker USING (true);
+  CREATE POLICY cad_marker_jobs_worker ON public.cad_marker_jobs FOR ALL TO tailorpath_worker USING (true) WITH CHECK (true);
+  CREATE POLICY cad_exports_worker ON public.cad_exports FOR ALL TO tailorpath_worker USING (true) WITH CHECK (true);
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0043_cad_processing.sql
+
+-- >>> BEGIN MIGRATION: 0044_cad_template_governance.sql
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('cad.templates.author','cad','Author and submit CAD evaluation template versions'),
+ ('cad.templates.review','cad','Review, publish and withdraw CAD evaluation template versions')
+ON CONFLICT DO NOTHING;
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM public.roles r CROSS JOIN public.permissions p
+ WHERE (r.code='admin' AND p.code='cad.templates.author')
+    OR (r.code='super_admin' AND p.code IN ('cad.templates.author','cad.templates.review'))
+ON CONFLICT DO NOTHING;
+
+ALTER TABLE public.pattern_template_versions
+ ADD COLUMN definition jsonb,
+ ADD COLUMN reference_cases jsonb,
+ ADD COLUMN review_state text CHECK(review_state IN ('draft','submitted','approved','published','withdrawn','deprecated')),
+ ADD COLUMN authored_by uuid REFERENCES public.profiles(id),
+ ADD COLUMN reviewed_by uuid REFERENCES public.profiles(id),
+ ADD COLUMN review_evidence jsonb,
+ ADD COLUMN reviewed_at timestamptz,
+ ADD COLUMN published_at timestamptz,
+ ADD CONSTRAINT cad_template_definition_guard CHECK(definition IS NULL OR
+  (canonical_unit='mm' AND verification_status IN ('experimental','deprecated') AND review_state IS NOT NULL
+   AND authored_by IS NOT NULL AND jsonb_typeof(definition)='object' AND jsonb_typeof(reference_cases)='array'
+   AND octet_length(definition::text)<=131072 AND octet_length(reference_cases::text)<=65536
+   AND ((reviewed_by IS NULL AND reviewed_at IS NULL) OR (reviewed_by<>authored_by AND reviewed_at IS NOT NULL))));
+
+CREATE FUNCTION public.cad_freeze_template_definition()
+RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.definition IS DISTINCT FROM OLD.definition OR NEW.reference_cases IS DISTINCT FROM OLD.reference_cases
+    OR NEW.template_id IS DISTINCT FROM OLD.template_id OR NEW.version_number IS DISTINCT FROM OLD.version_number
+    OR NEW.authored_by IS DISTINCT FROM OLD.authored_by OR NEW.formula_spec_version IS DISTINCT FROM OLD.formula_spec_version
+    OR NEW.canonical_unit IS DISTINCT FROM OLD.canonical_unit OR NEW.piece_definitions IS DISTINCT FROM OLD.piece_definitions
+    OR (OLD.reviewed_by IS NOT NULL AND (NEW.reviewed_by IS DISTINCT FROM OLD.reviewed_by
+      OR NEW.review_evidence IS DISTINCT FROM OLD.review_evidence OR NEW.reviewed_at IS DISTINCT FROM OLD.reviewed_at))
+ THEN RAISE EXCEPTION 'Create a new version for drafting or evidence changes.' USING ERRCODE='TP409';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER cad_template_definition_immutable BEFORE UPDATE ON public.pattern_template_versions
+ FOR EACH ROW WHEN(OLD.definition IS NOT NULL) EXECUTE FUNCTION public.cad_freeze_template_definition();
+CREATE TRIGGER cad_template_version_no_delete BEFORE DELETE ON public.pattern_template_versions
+ FOR EACH ROW WHEN(OLD.definition IS NOT NULL) EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE FUNCTION public.cad_author_template(p_actor uuid,p_definition jsonb,p_cases jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE family public.pattern_templates; version_id uuid; number int:=(p_definition->>'version')::int;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'cad.templates.author') THEN RAISE insufficient_privilege; END IF;
+ INSERT INTO public.pattern_templates(code,name,garment_category,description,is_active)
+ VALUES(p_definition->>'id',p_definition->>'name',p_definition->>'category',p_definition->>'method',false)
+ ON CONFLICT (code) DO NOTHING;
+ SELECT * INTO family FROM public.pattern_templates WHERE code=p_definition->>'id' FOR UPDATE;
+ IF family.code IN ('geometry_reference','princess_blouse_v1','straight_kurti_v1','basic_sleeve_v1','classic_shirt_v1')
+    OR family.garment_category<>p_definition->>'category' THEN RAISE invalid_parameter_value; END IF;
+ IF number<>(SELECT COALESCE(max(version_number),0)+1 FROM public.pattern_template_versions WHERE template_id=family.id) THEN
+  RAISE EXCEPTION 'Use the next template version number.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.pattern_template_versions(template_id,version_number,canonical_unit,formula_spec_version,piece_definitions,
+  definition,reference_cases,review_state,authored_by)
+ VALUES(family.id,number,'mm',family.code||'@'||number,p_definition->'pieces',p_definition,p_cases,'draft',p_actor)
+ RETURNING id INTO version_id;
+ PERFORM public.identity_audit(p_actor,'cad.template.authored','pattern_template_version',version_id,p_request);
+ RETURN jsonb_build_object('id',version_id,'state','draft','version',number);
+END $$;
+
+CREATE FUNCTION public.cad_transition_template(p_actor uuid,p_version uuid,p_action text,p_evidence jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE prior public.pattern_template_versions; next text;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,CASE WHEN p_action='submit-review' THEN 'cad.templates.author' ELSE 'cad.templates.review' END)
+ THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO prior FROM public.pattern_template_versions WHERE id=p_version AND definition IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ CASE p_action
+ WHEN 'submit-review' THEN
+  IF prior.authored_by<>p_actor THEN RAISE insufficient_privilege; END IF;
+  IF prior.review_state='draft' THEN next:='submitted'; END IF;
+ WHEN 'approve' THEN
+  IF prior.authored_by=p_actor THEN RAISE insufficient_privilege; END IF;
+  IF prior.review_state='submitted' AND jsonb_typeof(p_evidence)='object' THEN next:='approved'; END IF;
+ WHEN 'publish' THEN
+  IF prior.review_state='approved' THEN next:='published'; END IF;
+ WHEN 'withdraw' THEN
+  IF prior.review_state='published' THEN next:='withdrawn'; END IF;
+ WHEN 'deprecate' THEN
+  IF prior.review_state IN ('published','withdrawn') THEN next:='deprecated'; END IF;
+ ELSE RAISE invalid_parameter_value;
+ END CASE;
+ IF next IS NULL THEN RAISE EXCEPTION 'This template version cannot make the requested transition.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.pattern_template_versions SET review_state=next,
+  verification_status=CASE WHEN next='deprecated' THEN 'deprecated' ELSE verification_status END,
+  reviewed_by=CASE WHEN next='approved' THEN p_actor ELSE reviewed_by END,
+  review_evidence=CASE WHEN next='approved' THEN p_evidence ELSE review_evidence END,
+  reviewed_at=CASE WHEN next='approved' THEN now() ELSE reviewed_at END,
+  published_at=CASE WHEN next='published' THEN now() ELSE published_at END
+ WHERE id=p_version;
+ PERFORM public.identity_audit(p_actor,'cad.template.'||next,'pattern_template_version',p_version,p_request);
+ RETURN jsonb_build_object('id',p_version,'state',next,'version',prior.version_number);
+END $$;
+
+ALTER TABLE public.pattern_template_versions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.pattern_template_versions FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.cad_author_template(uuid,jsonb,jsonb,text),public.cad_transition_template(uuid,uuid,text,jsonb,text)
+ FROM PUBLIC,anon,authenticated;
+CREATE INDEX cad_template_publication_cursor ON public.pattern_template_versions(id) WHERE review_state='published';
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.pattern_template_versions TO tailorpath_api;
+  CREATE POLICY cad_template_versions_api ON public.pattern_template_versions FOR SELECT TO tailorpath_api USING (true);
+  GRANT EXECUTE ON FUNCTION public.cad_author_template(uuid,jsonb,jsonb,text),public.cad_transition_template(uuid,uuid,text,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0044_cad_template_governance.sql
+
+-- >>> BEGIN MIGRATION: 0045_cad_published_projects.sql
+ALTER TABLE public.cad_projects ADD COLUMN cad_garment_id uuid REFERENCES public.tailoring_order_items(id);
+CREATE INDEX cad_projects_garment ON public.cad_projects(cad_garment_id,id) WHERE deleted_at IS NULL;
+
+-- Linked geometry contains captured measurements. Require both Studio permissions in
+-- addition to the CAD workspace permission, including on export and marker reads.
+CREATE FUNCTION public.cad_project_source_access(p_actor uuid,p_business uuid,p_garment uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT p_garment IS NULL OR EXISTS (
+  SELECT 1 FROM public.tailor_businesses b WHERE b.id=p_business
+  AND public.identity_org_permission(p_actor,b.organization_id,'studio.orders')
+  AND public.identity_org_permission(p_actor,b.organization_id,'studio.measurements')
+ )
+$$;
+
+CREATE FUNCTION public.cad_studio_source(p_actor uuid,p_org uuid,p_order uuid,p_garment uuid)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; source jsonb;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF business IS NULL OR NOT public.cad_project_source_access(p_actor,business,p_garment)
+ THEN RAISE insufficient_privilege; END IF;
+ SELECT jsonb_build_object('orderId',o.id,'garmentId',g.id,'garmentTypeId',g.garment_type_id,'measurement',g.measurement_snapshot)
+ INTO source FROM public.tailoring_orders o JOIN public.tailoring_order_items g ON g.tailoring_order_id=o.id
+ WHERE o.id=p_order AND o.tailor_business_id=business AND g.id=p_garment
+ AND o.commercial_snapshot IS NOT NULL AND o.status NOT IN ('draft','cancelled')
+ AND g.item_status NOT IN ('draft','measurement_pending','cancelled')
+ AND g.measurement_snapshot#>>'{template,id}' IS NOT NULL AND g.measurement_snapshot->>'revisionId' IS NOT NULL;
+ RETURN source;
+END $$;
+
+CREATE FUNCTION public.cad_save_pattern(p_actor uuid,p_org uuid,p_project uuid,p_parent uuid,p_key uuid,
+ p_template uuid,p_request_body jsonb,p_revision jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; project public.cad_projects; parent public.cad_project_versions; response jsonb;
+ next_version int; template public.pattern_template_versions; family_code text; new_id uuid; checksum text;
+ source jsonb:=p_revision#>'{snapshot,studio}'; order_id uuid; garment_id uuid; current_source jsonb; command_scope text;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF p_project IS NOT NULL THEN
+  SELECT * INTO project FROM public.cad_projects p WHERE p.id=p_project AND p.deleted_at IS NULL
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id) FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+ END IF;
+ command_scope:='cad.save.'||COALESCE(p_org::text,'personal')||'.'||COALESCE(p_project::text,'new');
+ response:=public.commerce_begin_command(p_actor,command_scope,p_key,p_request_body);
+ IF response IS NOT NULL THEN RETURN response; END IF;
+
+ SELECT v.* INTO template FROM public.pattern_template_versions v JOIN public.pattern_templates t ON t.id=v.template_id
+ WHERE (p_template IS NOT NULL AND v.id=p_template AND v.review_state='published')
+    OR (p_template IS NULL AND t.code='geometry_reference' AND t.is_active AND v.version_number=1)
+ FOR SHARE OF v;
+ IF NOT FOUND THEN RAISE EXCEPTION 'This template version is unavailable for new drafting.' USING ERRCODE='TP409'; END IF;
+ SELECT code INTO family_code FROM public.pattern_templates WHERE id=template.template_id;
+ IF p_revision#>>'{document,template,id}' IS DISTINCT FROM family_code
+ OR p_revision#>>'{document,template,version}' IS DISTINCT FROM template.version_number::text
+ THEN RAISE invalid_parameter_value; END IF;
+
+ IF source IS NOT NULL THEN
+  order_id:=(source->>'orderId')::uuid; garment_id:=(source->>'garmentId')::uuid;
+  IF order_id IS NULL OR garment_id IS NULL
+   OR NOT public.cad_project_source_access(p_actor,business,garment_id)
+   OR template.definition#>>'{studioMapping,garmentTypeId}' IS DISTINCT FROM source->>'garmentTypeId'
+   OR template.definition#>>'{studioMapping,measurementTemplateId}' IS DISTINCT FROM source->>'measurementTemplateId'
+   OR template.definition#>>'{studioMapping,measurementTemplateVersion}' IS DISTINCT FROM source->>'measurementTemplateVersion'
+  THEN RAISE insufficient_privilege; END IF;
+ END IF;
+
+ IF p_project IS NULL THEN
+  IF source IS NOT NULL THEN
+   current_source:=public.cad_studio_source(p_actor,p_org,order_id,garment_id);
+   IF current_source#>>'{measurement,revisionId}' IS DISTINCT FROM source->>'revisionId'
+   THEN RAISE EXCEPTION 'Reopen the confirmed garment and select its pinned measurement.' USING ERRCODE='TP409'; END IF;
+  END IF;
+  INSERT INTO public.cad_projects(owner_user_id,tailor_business_id,tailoring_order_id,cad_garment_id,template_version_id,title,display_unit)
+  VALUES(p_actor,business,order_id,garment_id,template.id,p_request_body->>'title','mm') RETURNING * INTO project;
+  next_version:=1;
+ ELSE
+  SELECT * INTO parent FROM public.cad_project_versions WHERE cad_project_id=project.id AND version_number=project.current_version;
+  IF parent.id IS DISTINCT FROM p_parent THEN
+   RAISE EXCEPTION 'The project changed. Reopen its latest revision before saving.' USING ERRCODE='TP409';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM public.pattern_template_versions v WHERE v.id=project.template_version_id AND v.template_id=template.template_id)
+    OR (p_template IS NULL AND project.template_version_id<>template.id) THEN
+   RAISE EXCEPTION 'Select a version in this project’s template family.' USING ERRCODE='TP409';
+  END IF;
+  IF project.cad_garment_id IS DISTINCT FROM garment_id
+    OR parent.revision_content#>'{snapshot,studio}' IS DISTINCT FROM source THEN
+   RAISE EXCEPTION 'The pinned Studio measurement must be preserved.' USING ERRCODE='TP409';
+  END IF;
+  next_version:=project.current_version+1;
+  UPDATE public.cad_projects SET current_version=next_version,template_version_id=template.id WHERE id=project.id;
+ END IF;
+
+ checksum:=encode(sha256(convert_to(p_revision::text,'UTF8')),'hex');
+ INSERT INTO public.cad_project_versions(cad_project_id,version_number,measurements_cm,adjustments,created_by,parent_version_id,
+  engine_version,template_version_id,revision_content,content_checksum)
+ VALUES(project.id,next_version,'{}','{}',p_actor,parent.id,p_revision#>>'{document,engineVersion}',template.id,p_revision,checksum)
+ RETURNING id INTO new_id;
+ PERFORM public.identity_audit(p_actor,'cad.revision.saved','cad_project_version',new_id,p_request_id);
+ RETURN public.commerce_end_command(p_actor,command_scope,p_key,jsonb_build_object(
+  'id',project.id,'revisionId',new_id,'checksum',checksum,'version',next_version));
+END $$;
+
+CREATE OR REPLACE FUNCTION public.cad_save_reference(p_actor uuid,p_org uuid,p_project uuid,p_parent uuid,p_key uuid,
+ p_request_body jsonb,p_revision jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT public.cad_save_pattern(p_actor,p_org,p_project,p_parent,p_key,NULL,p_request_body,p_revision,p_request_id)
+$$;
+
+REVOKE ALL ON FUNCTION public.cad_project_source_access(uuid,uuid,uuid),public.cad_studio_source(uuid,uuid,uuid,uuid),
+ public.cad_save_pattern(uuid,uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.cad_project_source_access(uuid,uuid,uuid),public.cad_studio_source(uuid,uuid,uuid,uuid),
+   public.cad_save_pattern(uuid,uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.cad_archive_project(p_actor uuid,p_org uuid,p_project uuid,p_key uuid,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; result jsonb; scope text:='cad.archive.'||COALESCE(p_org::text,'personal')||'.'||p_project;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ result:=public.commerce_begin_command(p_actor,scope,p_key,'{}');
+ IF result IS NOT NULL THEN RETURN result; END IF;
+ UPDATE public.cad_projects p SET deleted_at=now() WHERE p.id=p_project AND p.deleted_at IS NULL
+  AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'cad.project.archived','cad_project',p_project,p_request_id);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_project));
+END $$;
+
+CREATE OR REPLACE FUNCTION public.cad_enqueue(p_actor uuid,p_org uuid,p_project uuid,p_revision uuid,p_key uuid,p_kind text,p_settings jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; job uuid; queue uuid; cached jsonb; source jsonb; command_scope text;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF p_kind NOT IN ('marker','export') THEN RAISE invalid_parameter_value; END IF;
+ SELECT v.revision_content INTO source FROM public.cad_projects p JOIN public.cad_project_versions v ON v.cad_project_id=p.id
+ WHERE p.id=p_project AND p.deleted_at IS NULL AND v.id=p_revision AND v.revision_content IS NOT NULL
+  AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id) FOR SHARE OF p;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF source#>>'{document,geometryValid}' IS DISTINCT FROM 'true' THEN
+  RAISE EXCEPTION 'Resolve blocking pattern issues first.' USING ERRCODE='22023';
+ END IF;
+ IF p_kind='export' AND p_settings->>'purpose' IS DISTINCT FROM 'evaluation' THEN RAISE insufficient_privilege; END IF;
+ command_scope:='cad.'||p_kind||'.'||COALESCE(p_org::text,'personal')||'.'||p_project;
+ cached:=public.commerce_begin_command(p_actor,command_scope,p_key,jsonb_build_object('revisionId',p_revision,'settings',p_settings));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ -- Serialize the per-user queue limit across projects and both job types.
+ PERFORM 1 FROM public.profiles WHERE id=p_actor FOR UPDATE;
+ IF (SELECT count(*) FROM public.cad_marker_jobs j JOIN public.background_jobs q ON q.id=j.queue_id
+      WHERE j.requested_by=p_actor AND j.status IN ('queued','processing') AND q.status IN ('queued','retry','running')) +
+    (SELECT count(*) FROM public.cad_exports j JOIN public.background_jobs q ON q.id=j.queue_id
+      WHERE j.requested_by=p_actor AND j.job_settings IS NOT NULL AND j.status IN ('queued','processing') AND q.status IN ('queued','retry','running')) >= 6 THEN
+  RAISE EXCEPTION 'Wait for a CAD job to finish or cancel one before adding another.' USING ERRCODE='TP409';
+ END IF;
+ job:=gen_random_uuid();
+ INSERT INTO public.background_jobs(job_type,payload,max_attempts)
+ VALUES('cad.'||p_kind,jsonb_build_object('id',job),3) RETURNING id INTO queue;
+ IF p_kind='marker' THEN
+  INSERT INTO public.cad_marker_jobs(id,revision_id,requested_by,settings,queue_id) VALUES(job,p_revision,p_actor,p_settings,queue);
+ ELSE
+  INSERT INTO public.cad_exports(id,cad_project_version_id,requested_by,export_format,job_settings,queue_id)
+  VALUES(job,p_revision,p_actor,p_settings->>'format',p_settings,queue);
+ END IF;
+ PERFORM public.identity_audit(p_actor,'cad.'||p_kind||'.requested','cad_job',job,p_request_id);
+ RETURN public.commerce_end_command(p_actor,command_scope,p_key,jsonb_build_object('id',job,'status','queued'));
+END $$;
+
+CREATE OR REPLACE FUNCTION public.cad_cancel_job(p_actor uuid,p_org uuid,p_job uuid,p_kind text,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; changed uuid;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ IF p_kind='marker' THEN
+  UPDATE public.cad_marker_jobs j SET status='cancelled',completed_at=now()
+  FROM public.cad_project_versions v JOIN public.cad_projects p ON p.id=v.cad_project_id
+  WHERE j.id=p_job AND j.revision_id=v.id AND j.status IN ('queued','processing','cancelled') AND p.deleted_at IS NULL
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id)
+  RETURNING j.id INTO changed;
+ ELSE
+  UPDATE public.cad_exports j SET status='cancelled',completed_at=now()
+  FROM public.cad_project_versions v JOIN public.cad_projects p ON p.id=v.cad_project_id
+  WHERE j.id=p_job AND j.cad_project_version_id=v.id AND j.job_settings IS NOT NULL AND j.status IN ('queued','processing','cancelled') AND p.deleted_at IS NULL
+   AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+   AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id)
+  RETURNING j.id INTO changed;
+ END IF;
+ IF changed IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'cad.'||p_kind||'.cancelled','cad_job',changed,p_request_id);
+ RETURN jsonb_build_object('id',changed,'status','cancelled');
+END $$;
+-- <<< END MIGRATION: 0045_cad_published_projects.sql
+
+-- >>> BEGIN MIGRATION: 0046_cad_marker_revisions.sql
+CREATE TABLE public.cad_marker_versions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ job_id uuid NOT NULL REFERENCES public.cad_marker_jobs(id),
+ parent_id uuid REFERENCES public.cad_marker_versions(id),
+ version_number integer NOT NULL CHECK(version_number>0),
+ layout jsonb NOT NULL CHECK(jsonb_typeof(layout)='object' AND octet_length(layout::text)<=524288
+  AND layout->'valid' IS NOT DISTINCT FROM 'true'::jsonb AND layout->'issues' IS NOT DISTINCT FROM '[]'::jsonb
+  AND layout->'unplaced' IS NOT DISTINCT FROM '[]'::jsonb),
+ checksum text NOT NULL CHECK(checksum ~ '^[0-9a-f]{64}$'),
+ authored_by uuid NOT NULL REFERENCES public.profiles(id),
+ created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(job_id,version_number)
+);
+CREATE INDEX cad_marker_version_cursor ON public.cad_marker_versions(job_id,id);
+CREATE INDEX cad_marker_job_cursor ON public.cad_marker_jobs(revision_id,id);
+CREATE TRIGGER cad_marker_version_immutable BEFORE UPDATE OR DELETE ON public.cad_marker_versions
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+ALTER TABLE public.cad_marker_versions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.cad_marker_versions FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.cad_save_marker_version(p_actor uuid,p_org uuid,p_job uuid,p_parent uuid,p_key uuid,
+ p_request_body jsonb,p_layout jsonb,p_request_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE business uuid; previous public.cad_marker_versions; cached jsonb; version_id uuid; checksum text; next_version int;
+ command_scope text:='cad.marker.save.'||COALESCE(p_org::text,'personal')||'.'||p_job;
+BEGIN
+ business:=public.cad_workspace(p_actor,p_org,'cad.projects.write');
+ PERFORM 1 FROM public.cad_marker_jobs j JOIN public.cad_project_versions v ON v.id=j.revision_id
+ JOIN public.cad_projects p ON p.id=v.cad_project_id WHERE j.id=p_job AND p.deleted_at IS NULL
+  AND ((business IS NULL AND p.tailor_business_id IS NULL AND p.owner_user_id=p_actor) OR p.tailor_business_id=business)
+  AND public.cad_project_source_access(p_actor,p.tailor_business_id,p.cad_garment_id)
+  AND j.status='completed' FOR UPDATE OF j FOR SHARE OF p;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ cached:=public.commerce_begin_command(p_actor,command_scope,p_key,p_request_body);
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO previous FROM public.cad_marker_versions WHERE job_id=p_job ORDER BY version_number DESC LIMIT 1;
+ IF previous.id IS DISTINCT FROM p_parent THEN
+  RAISE EXCEPTION 'The marker changed. Open its latest saved revision before editing.' USING ERRCODE='TP409';
+ END IF;
+ IF p_layout->'valid' IS DISTINCT FROM 'true'::jsonb
+   OR p_layout->'issues' IS DISTINCT FROM '[]'::jsonb OR p_layout->'unplaced' IS DISTINCT FROM '[]'::jsonb THEN
+  RAISE EXCEPTION 'Resolve marker validation issues before saving.' USING ERRCODE='22023';
+ END IF;
+ next_version:=COALESCE(previous.version_number,0)+1;
+ checksum:=encode(sha256(convert_to(p_layout::text,'UTF8')),'hex');
+ INSERT INTO public.cad_marker_versions(job_id,parent_id,version_number,layout,checksum,authored_by)
+ VALUES(p_job,p_parent,next_version,p_layout,checksum,p_actor) RETURNING id INTO version_id;
+ PERFORM public.identity_audit(p_actor,'cad.marker.versioned','cad_marker_version',version_id,p_request_id);
+ RETURN public.commerce_end_command(p_actor,command_scope,p_key,jsonb_build_object('id',version_id,'version',next_version,'checksum',checksum));
+END $$;
+
+REVOKE ALL ON FUNCTION public.cad_save_marker_version(uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT SELECT ON public.cad_marker_versions TO tailorpath_api;
+  CREATE POLICY cad_marker_versions_api ON public.cad_marker_versions FOR SELECT TO tailorpath_api USING (true);
+  GRANT EXECUTE ON FUNCTION public.cad_save_marker_version(uuid,uuid,uuid,uuid,uuid,jsonb,jsonb,text) TO tailorpath_api;
+ END IF;
+END $$;
+
+-- Allow configured large-format PDF sheets in the existing CAD export queue.
+ALTER TABLE public.cad_exports DROP CONSTRAINT cad_exports_export_format_check;
+ALTER TABLE public.cad_exports ADD CHECK (
+ export_format IN ('pdf_a4_tiled','pdf_a3_tiled','pdf_full_scale','pdf_plotter','svg','dxf')
+);
+-- <<< END MIGRATION: 0046_cad_marker_revisions.sql
+
+-- >>> BEGIN MIGRATION: 0047_hyperlocal_geography.sql
+-- Keep approved first-party store coordinates separate from any temporary provider result.
+ALTER TABLE public.local_stores
+ ADD CONSTRAINT local_store_coordinate_pair CHECK (
+   (latitude IS NULL AND longitude IS NULL) OR
+   (latitude IS NOT NULL AND longitude IS NOT NULL AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180)
+ ) NOT VALID;
+
+CREATE INDEX local_stores_active_latitude ON public.local_stores(latitude)
+ WHERE is_active AND verification_status='approved' AND longitude IS NOT NULL;
+CREATE INDEX local_stores_active_city ON public.local_stores(lower(city),id)
+ WHERE is_active AND verification_status='approved';
+CREATE INDEX local_stores_active_pin ON public.local_stores(pin_code,id)
+ WHERE is_active AND verification_status='approved';
+
+CREATE FUNCTION public.geo_distance_meters(lat1 double precision, lng1 double precision,
+ lat2 double precision, lng2 double precision)
+RETURNS double precision LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path=pg_catalog AS $$
+ SELECT 12742017.6*asin(sqrt(least(1.0,power(sin(radians(lat2-lat1)/2),2)
+    +cos(radians(lat1))*cos(radians(lat2))*power(sin(radians(lng2-lng1)/2),2))))
+$$;
+
+-- The portable path supports disposable PostgreSQL and installations without PostGIS.
+CREATE FUNCTION public.geo_store_radius(lat double precision,lng double precision,radius_m integer)
+RETURNS TABLE(id uuid,distance_m double precision)
+LANGUAGE sql STABLE AS $$
+ SELECT s.id,d.meters
+ FROM public.local_stores s
+ CROSS JOIN LATERAL (SELECT public.geo_distance_meters(lat,lng,s.latitude::double precision,s.longitude::double precision) AS meters) d
+ WHERE lat BETWEEN -90 AND 90 AND lng BETWEEN -180 AND 180 AND radius_m BETWEEN 1000 AND 100000
+   AND s.is_active AND s.verification_status='approved' AND s.longitude BETWEEN -180 AND 180
+   AND s.latitude BETWEEN greatest(-90,lat-radius_m/111000.0) AND least(90,lat+radius_m/111000.0)
+   AND d.meters<=radius_m
+$$;
+
+-- Use the extension's actual namespace, including installations where it was enabled before this migration.
+CREATE SCHEMA IF NOT EXISTS extensions;
+DO $migration$
+DECLARE extension_schema text;
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name='postgis') THEN
+   BEGIN
+     CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA extensions;
+   EXCEPTION WHEN insufficient_privilege THEN
+     RAISE NOTICE 'PostGIS is available but requires installation by the database operator';
+   END;
+ END IF;
+ SELECT n.nspname INTO extension_schema FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='postgis';
+ IF extension_schema IS NULL THEN RETURN; END IF;
+ EXECUTE format($sql$
+   CREATE INDEX local_stores_active_geography ON public.local_stores USING gist
+    ((%1$I.st_setsrid(%1$I.st_makepoint(longitude::double precision,latitude::double precision),4326)::%1$I.geography))
+    WHERE is_active AND verification_status='approved' AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180
+ $sql$,extension_schema);
+ EXECUTE format($sql$
+   CREATE OR REPLACE FUNCTION public.geo_store_radius(lat double precision,lng double precision,radius_m integer)
+   RETURNS TABLE(id uuid,distance_m double precision)
+   LANGUAGE sql STABLE AS $body$
+     SELECT s.id,%1$I.st_distance(point.store_point,point.origin,false)
+     FROM public.local_stores s
+     CROSS JOIN LATERAL (SELECT
+       %1$I.st_setsrid(%1$I.st_makepoint(s.longitude::double precision,s.latitude::double precision),4326)::%1$I.geography AS store_point,
+       %1$I.st_setsrid(%1$I.st_makepoint(lng,lat),4326)::%1$I.geography AS origin) point
+     WHERE lat BETWEEN -90 AND 90 AND lng BETWEEN -180 AND 180 AND radius_m BETWEEN 1000 AND 100000
+       AND s.is_active AND s.verification_status='approved' AND s.latitude BETWEEN -90 AND 90 AND s.longitude BETWEEN -180 AND 180
+       AND %1$I.st_dwithin(point.store_point,point.origin,radius_m,false)
+   $body$
+ $sql$,extension_schema);
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   EXECUTE format('GRANT USAGE ON SCHEMA %I TO tailorpath_api',extension_schema);
+ END IF;
+END
+$migration$;
+
+REVOKE ALL ON FUNCTION public.geo_store_radius(double precision,double precision,integer) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.geo_store_radius(double precision,double precision,integer) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0047_hyperlocal_geography.sql
+
+-- >>> BEGIN MIGRATION: 0048_hyperlocal_storefronts.sql
+-- Organizations share verification, vendor accounts and stock movements across physical branches.
+ALTER TABLE public.local_stores DROP CONSTRAINT local_stores_organization_id_key;
+CREATE INDEX local_stores_org_branch ON public.local_stores(organization_id,id);
+ALTER TABLE public.local_stores ADD COLUMN time_zone text NOT NULL DEFAULT 'Asia/Kolkata';
+
+CREATE TABLE public.store_holiday_hours (
+ store_id uuid NOT NULL REFERENCES public.local_stores(id) ON DELETE CASCADE,
+ local_date date NOT NULL, opens_at time, closes_at time, is_closed boolean NOT NULL,
+ PRIMARY KEY(store_id,local_date),
+ CHECK ((is_closed AND opens_at IS NULL AND closes_at IS NULL)
+     OR (NOT is_closed AND opens_at IS NOT NULL AND closes_at IS NOT NULL AND opens_at<>closes_at))
+);
+ALTER TABLE public.store_holiday_hours ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.store_holiday_hours,public.store_service_areas FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.geo_store_is_open(p_store uuid,p_time_zone text,p_now timestamptz)
+RETURNS boolean LANGUAGE sql STABLE STRICT SET search_path=pg_catalog,public AS $$
+ WITH local_clock AS (SELECT p_now AT TIME ZONE p_time_zone AS t),
+ dates AS (
+   SELECT current_day,t::date-current_day AS date,t::time AS local_time
+   FROM local_clock CROSS JOIN (VALUES (0),(1)) n(current_day)
+ ), slots AS (
+   SELECT d.current_day,d.local_time,h.local_date IS NOT NULL AS holiday,
+     COALESCE(h.is_closed,w.is_closed) AS closed,
+     CASE WHEN h.local_date IS NOT NULL THEN h.opens_at ELSE w.opens_at END AS opens,
+     CASE WHEN h.local_date IS NOT NULL THEN h.closes_at ELSE w.closes_at END AS closes
+   FROM dates d LEFT JOIN public.store_holiday_hours h ON h.store_id=p_store AND h.local_date=d.date
+   LEFT JOIN public.store_operating_hours w ON w.store_id=p_store AND w.day_of_week=extract(dow FROM d.date)
+ )
+ SELECT CASE
+  WHEN NOT EXISTS(SELECT 1 FROM public.store_operating_hours WHERE store_id=p_store)
+    AND NOT EXISTS(SELECT 1 FROM slots WHERE holiday) THEN NULL
+  ELSE EXISTS(SELECT 1 FROM slots s WHERE NOT s.closed AND (
+    (s.current_day=0 AND s.local_time>=s.opens AND (s.closes<s.opens OR s.local_time<s.closes))
+    OR (s.current_day=1 AND s.closes<s.opens AND s.local_time<s.closes
+        AND NOT EXISTS(SELECT 1 FROM slots today WHERE today.current_day=0 AND today.holiday))))
+ END
+$$;
+
+-- This projection always sources offers from the branch's active mapped balances.
+CREATE VIEW public.local_store_offers AS
+ SELECT DISTINCT sl.store_id, o.id, o.product_id, o.variant_id,o.unit_price_minor,o.currency,o.wholesale
+ FROM public.store_inventory_locations sl
+ JOIN public.local_stores s ON s.id=sl.store_id AND s.is_active AND s.verification_status='approved'
+ JOIN public.inventory_locations l ON l.id=sl.location_id AND l.kind='store' AND l.is_active
+ JOIN public.inventories i ON i.location_id=l.id AND i.vendor_id=l.vendor_id AND i.sellable_qty>0
+ JOIN public.vendor_offers vo ON vo.sku_id=i.sku_id AND vo.vendor_id=l.vendor_id
+ JOIN public.vendors v ON v.id=vo.vendor_id AND v.organization_id=s.organization_id
+ JOIN public.market_offers o ON o.id=vo.id AND o.fulfillment_method IN ('both','pickup')
+ WHERE i.sellable_qty>=o.min_order_qty*o.inventory_per_unit;
+REVOKE ALL ON public.local_store_offers FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.geo_store_is_open(uuid,text,timestamptz) FROM PUBLIC,anon,authenticated;
+
+DO $migration$
+BEGIN
+ IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT SELECT ON public.local_store_offers TO tailorpath_api;
+   CREATE POLICY local_holiday_api_read ON public.store_holiday_hours FOR SELECT TO tailorpath_api USING (true);
+   GRANT SELECT ON public.store_holiday_hours TO tailorpath_api;
+   GRANT SELECT ON public.store_service_areas TO tailorpath_api;
+   GRANT EXECUTE ON FUNCTION public.geo_store_is_open(uuid,text,timestamptz) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE OR REPLACE FUNCTION public.market_store_save(p_actor uuid,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE org_id uuid:=(p->>'organizationId')::uuid; saved_store uuid; store jsonb;
+ store_timezone text:=COALESCE(p->>'timeZone','Asia/Kolkata');
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.organizations o WHERE o.id=org_id AND o.org_type='local_store'
+       AND o.verification_status='approved' AND o.is_active) THEN
+   RAISE EXCEPTION 'Select an approved local-store organization' USING ERRCODE='22023';
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=store_timezone) THEN
+   RAISE EXCEPTION 'Choose a valid store timezone' USING ERRCODE='22023';
+ END IF;
+ IF p_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.local_stores WHERE id=p_id AND organization_id=org_id) THEN RETURN NULL; END IF;
+ INSERT INTO public.local_stores(id,organization_id,store_name,description,category,address_line1,locality,city,state,pin_code,
+    latitude,longitude,photo_urls,verification_status,is_active,supports_click_and_collect,supports_local_delivery,time_zone)
+ VALUES(COALESCE(p_id,gen_random_uuid()),org_id,p->>'name',p->>'description',p->>'category',p->>'address',
+  p->>'locality',p->>'city',p->>'state',p->>'pin',(p->>'latitude')::numeric,(p->>'longitude')::numeric,
+  ARRAY(SELECT jsonb_array_elements_text(p->'photos')),'approved',(p->>'active')::boolean,COALESCE((p->>'pickup')::boolean,false),false,store_timezone)
+ ON CONFLICT(id) DO UPDATE SET (store_name,description,category,address_line1,locality,city,state,pin_code,
+    latitude,longitude,photo_urls,verification_status,is_active,time_zone,supports_click_and_collect)=
+    (EXCLUDED.store_name,EXCLUDED.description,EXCLUDED.category,EXCLUDED.address_line1,EXCLUDED.locality,EXCLUDED.city,
+     EXCLUDED.state,EXCLUDED.pin_code,EXCLUDED.latitude,EXCLUDED.longitude,EXCLUDED.photo_urls,EXCLUDED.verification_status,EXCLUDED.is_active,COALESCE(p->>'timeZone',local_stores.time_zone),
+     COALESCE((p->>'pickup')::boolean,local_stores.supports_click_and_collect))
+ WHERE local_stores.organization_id=org_id
+ RETURNING id,to_jsonb(local_stores) INTO saved_store,store;
+ DELETE FROM public.store_operating_hours WHERE store_operating_hours.store_id=saved_store;
+ INSERT INTO public.store_operating_hours(store_id,day_of_week,opens_at,closes_at,is_closed)
+ SELECT saved_store,(h->>'day')::smallint,(h->>'opens')::time,(h->>'closes')::time,(h->>'closed')::boolean
+ FROM jsonb_array_elements(p->'hours') h;
+ DELETE FROM public.store_inventory_locations WHERE store_inventory_locations.store_id=saved_store;
+ INSERT INTO public.store_inventory_locations(store_id,location_id)
+ SELECT saved_store,loc::uuid FROM jsonb_array_elements_text(p->'locations') loc;
+ IF p ? 'holidayHours' THEN
+   DELETE FROM public.store_holiday_hours WHERE store_id=saved_store;
+   INSERT INTO public.store_holiday_hours(store_id,local_date,opens_at,closes_at,is_closed)
+    SELECT saved_store,(h->>'date')::date,(h->>'opens')::time,(h->>'closes')::time,(h->>'closed')::boolean
+    FROM jsonb_array_elements(p->'holidayHours') h;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'marketplace.store.saved','store',saved_store,p_request);
+ RETURN store;
+END $$;
+
+
+CREATE UNIQUE INDEX market_store_branch_identity ON public.local_stores
+ (organization_id,lower(store_name),lower(address_line1),pin_code);
+
+CREATE FUNCTION public.market_partner_store_hours(p_actor uuid,p_org uuid,p_id uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid; store public.local_stores;
+BEGIN
+ seller:=public.market_vendor(p_actor,p_org,'marketplace.inventory');
+ SELECT * INTO store FROM public.local_stores WHERE id=p_id AND organization_id=p_org AND verification_status='approved' FOR UPDATE;
+ IF NOT FOUND OR seller IS NULL THEN RETURN NULL; END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=p->>'timeZone') THEN RAISE invalid_parameter_value; END IF;
+ UPDATE public.local_stores SET time_zone=p->>'timeZone' WHERE id=p_id;
+ IF p ? 'hours' THEN
+  DELETE FROM public.store_operating_hours WHERE store_id=p_id;
+  INSERT INTO public.store_operating_hours(store_id,day_of_week,opens_at,closes_at,is_closed)
+   SELECT p_id,(h->>'day')::smallint,(h->>'opens')::time,(h->>'closes')::time,(h->>'closed')::boolean
+   FROM jsonb_array_elements(p->'hours') h;
+ END IF;
+ IF p ? 'holidayHours' THEN
+  INSERT INTO public.store_holiday_hours(store_id,local_date,opens_at,closes_at,is_closed)
+   SELECT p_id,(h->>'date')::date,(h->>'opens')::time,(h->>'closes')::time,(h->>'closed')::boolean
+   FROM jsonb_array_elements(p->'holidayHours') h
+  ON CONFLICT(store_id,local_date) DO UPDATE SET (opens_at,closes_at,is_closed)=(EXCLUDED.opens_at,EXCLUDED.closes_at,EXCLUDED.is_closed);
+ END IF;
+ PERFORM public.identity_audit(p_actor,'marketplace.store.hours.saved','store',p_id,p_request);
+ RETURN jsonb_build_object('id',p_id);
+END $$;
+REVOKE ALL ON FUNCTION public.market_partner_store_hours(uuid,uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.market_partner_store_hours(uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0048_hyperlocal_storefronts.sql
+
+-- >>> BEGIN MIGRATION: 0049_hyperlocal_fulfillment.sql
+ALTER TABLE public.checkout_sessions ADD COLUMN fulfillment_store_id uuid REFERENCES public.local_stores(id) ON DELETE RESTRICT;
+CREATE INDEX commerce_branch_sessions ON public.checkout_sessions(fulfillment_store_id,state,id) WHERE fulfillment_store_id IS NOT NULL;
+ALTER TABLE public.store_service_areas
+ ADD COLUMN local_delivery_active boolean NOT NULL DEFAULT false,
+ ADD COLUMN free_delivery_minor bigint CHECK(free_delivery_minor>=0),
+ ADD COLUMN tax_bps integer NOT NULL DEFAULT 0 CHECK(tax_bps BETWEEN 0 AND 2800),
+ ADD COLUMN max_weight_grams integer CHECK(max_weight_grams BETWEEN 1 AND 100000),
+ ADD COLUMN max_edge_mm integer CHECK(max_edge_mm BETWEEN 1 AND 2500),
+ ADD COLUMN max_active_orders integer NOT NULL DEFAULT 10 CHECK(max_active_orders BETWEEN 1 AND 1000),
+ ADD CHECK (NOT local_delivery_active OR (max_weight_grams IS NOT NULL AND max_edge_mm IS NOT NULL));
+ALTER TABLE public.local_stores ALTER COLUMN supports_click_and_collect SET DEFAULT false;
+
+CREATE FUNCTION public.commerce_price_fulfillment(p_user uuid,p_cart uuid,p_address uuid,p_coupon text,p_selected uuid[],p_store uuid)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE address public.addresses; coupon public.coupons; lines jsonb; destination jsonb; result jsonb; branch public.market_stores; coverage public.store_service_areas;
+ store_mode text:=CASE WHEN p_store IS NULL THEN NULL WHEN p_address IS NULL THEN 'pickup' ELSE 'local_delivery' END;
+BEGIN
+ IF p_store IS NOT NULL THEN
+   SELECT s.* INTO branch FROM public.market_stores s JOIN public.local_stores l ON l.id=s.id
+    WHERE s.id=p_store AND CASE store_mode WHEN 'pickup' THEN l.supports_click_and_collect ELSE l.supports_local_delivery END;
+   IF NOT FOUND THEN RAISE EXCEPTION 'This branch does not offer the selected fulfillment method.' USING ERRCODE='TP413'; END IF;
+ END IF;
+ IF store_mode='pickup' THEN
+   destination:=jsonb_build_object('recipient',branch.name,'phone',branch.phone,'line1',branch.address,
+     'locality',branch.locality,'city',branch.city,'state',branch.state,'pin',branch."pinCode",'country','IN');
+ ELSE
+   SELECT * INTO address FROM public.addresses WHERE id=p_address AND user_id=p_user AND deleted_at IS NULL;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current delivery address.' USING ERRCODE='TP404'; END IF;
+   destination:=jsonb_build_object('recipient',address.recipient_name,'phone',address.phone_e164,'line1',address.line1,
+     'line2',address.line2,'locality',address.locality,'city',address.city,'state',address.state,'pin',address.pin_code,'country',address.country_code);
+   IF store_mode='local_delivery' THEN
+     SELECT * INTO coverage FROM public.store_service_areas WHERE store_id=p_store AND pin_code=address.pin_code AND local_delivery_active;
+     IF NOT FOUND OR address.country_code<>'IN' THEN
+       RAISE EXCEPTION 'Local delivery does not cover this PIN.' USING ERRCODE='TP413'; END IF;
+     IF NOT COALESCE((SELECT public.geo_store_is_open(l.id,l.time_zone,clock_timestamp()) FROM public.local_stores l WHERE l.id=p_store),false) THEN
+       RAISE EXCEPTION 'Local delivery can be ordered during configured branch opening hours.' USING ERRCODE='TP413'; END IF;
+     IF (SELECT count(*) FROM public.checkout_sessions session
+          JOIN public.orders o ON o.checkout_session_id=session.id JOIN public.vendor_orders v ON v.order_id=o.id
+          WHERE session.fulfillment_store_id=p_store AND session.quote->'address'->>'pin'=address.pin_code
+           AND v.status IN ('pending_payment','confirmed','processing','packed','shipped','out_for_delivery','delivery_failed'))
+          >=coverage.max_active_orders THEN
+       RAISE EXCEPTION 'Local delivery is at capacity for this PIN.' USING ERRCODE='TP413'; END IF;
+   END IF;
+ END IF;
+ IF p_coupon IS NOT NULL THEN
+   SELECT * INTO coupon FROM public.coupons c WHERE c.code=p_coupon AND c.is_active AND now()>=c.valid_from AND now()<c.valid_until
+    AND (c.eligible_user_id IS NULL OR c.eligible_user_id=p_user);
+   IF NOT FOUND OR (coupon.first_order_only AND EXISTS(SELECT 1 FROM public.orders WHERE user_id=p_user
+      AND status NOT IN ('pending_payment','cancelled','exception'))) THEN
+       RAISE EXCEPTION 'The selected coupon is unavailable.' USING ERRCODE='TP409';
+   END IF;
+ END IF;
+
+ SELECT jsonb_agg(to_jsonb(raw) ORDER BY raw.offer_id) INTO lines FROM (
+ SELECT ci.id AS line_id,vo.id AS offer_id,vo.vendor_id,vo.sku_id,vo.variant_id,v.title AS variant,
+   p.id AS product_id,p.category_id,p.title,vo.seller_sku AS sku,vo.fulfillment_method,
+   e.display_name AS seller,e.organization_id,ci.quantity,vo.sell_unit,v.inventory_unit,
+   vo.is_wholesale,vo.cod_eligible,p.gst_rate_bps,p.hsn_code,
+   CASE WHEN p.is_returnable THEN p.return_window_days ELSE 0 END AS return_days,
+   vo.return_terms,COALESCE(vo.warranty_terms,p.warranty) AS warranty,
+   q.price->>'unitPriceMinor' AS unit_price,q.price->>'inventoryQuantity' AS stock_quantity,q.price->>'subtotalMinor' AS gross
+ FROM public.cart_items ci JOIN public.vendor_offers vo ON vo.id=ci.offer_id
+ JOIN public.product_variants v ON v.id=vo.variant_id JOIN public.products p ON p.id=v.product_id
+ JOIN public.vendors e ON e.id=vo.vendor_id
+ LEFT JOIN LATERAL(SELECT public.commerce_offer_price(vo.id,ci.quantity) AS price OFFSET 0) q ON true
+ WHERE ci.cart_id=p_cart AND NOT ci.saved_for_later AND (p_selected IS NULL OR ci.id=ANY(p_selected))
+ ) raw;
+ IF lines IS NULL OR (p_selected IS NOT NULL AND cardinality(p_selected)<>jsonb_array_length(lines)) THEN
+   RAISE EXCEPTION 'Select available items from your cart.' USING ERRCODE='TP409';
+ END IF;
+ IF EXISTS(SELECT 1 FROM jsonb_array_elements(lines) l WHERE l->>'gross' IS NULL OR (l->>'gross')::numeric<=0) THEN
+   RAISE EXCEPTION 'An offer or quantity has changed. Review your cart.' USING ERRCODE='TP409';
+ END IF;
+
+ WITH items AS MATERIALIZED (
+   SELECT l.*, l.gross::bigint AS inclusive, l.stock_quantity::numeric AS stock,
+    (coupon.id IS NOT NULL AND (coupon.vendor_id IS NULL OR coupon.vendor_id=l.vendor_id)
+     AND (coupon.product_id IS NULL OR coupon.product_id=l.product_id)
+     AND (coupon.category_id IS NULL OR EXISTS(SELECT 1 FROM public.market_categories c
+           WHERE c.id=l.category_id AND coupon.category_id=ANY(c.path_ids)))
+     AND (coupon.wholesale_eligible OR NOT l.is_wholesale)) AS eligible
+   FROM jsonb_to_recordset(lines) AS l(line_id uuid,offer_id uuid,vendor_id uuid,sku_id uuid,variant_id uuid,variant text,
+     product_id uuid,category_id uuid,title text,sku text,fulfillment_method text,seller text,organization_id uuid,quantity numeric,
+     sell_unit text,inventory_unit text,is_wholesale boolean,cod_eligible boolean,gst_rate_bps int,hsn_code text,
+     return_days int,return_terms text,warranty text,unit_price text,stock_quantity text,gross text)
+ ), required AS (
+   SELECT vendor_id,sku_id,sum(stock) AS quantity FROM items GROUP BY vendor_id,sku_id
+ ), vendors AS (
+   SELECT vendor_id, bool_and(cod_eligible) AS can_cod,bool_and(eligible) AS all_eligible,
+     sum(inclusive)::bigint AS gross FROM items GROUP BY vendor_id
+ ), delivery AS MATERIALIZED (
+   SELECT v.vendor_id,v.all_eligible,v.can_cod,v.gross,rate.id AS rate_id,rate.location_id,rate.label,
+    rate.shipping_minor,rate.shipping_tax_bps,rate.cod_allowed,rate.cod_limit_minor
+   FROM vendors v LEFT JOIN LATERAL(
+     SELECT r.id,r.location_id,r.label,r.shipping_minor,r.shipping_tax_bps,r.cod_allowed,r.cod_limit_minor FROM public.commerce_delivery_rates r JOIN public.inventory_locations loc ON loc.id=r.location_id
+       AND loc.vendor_id=v.vendor_id AND loc.is_active
+     WHERE p_store IS NULL AND r.active AND r.destination_pin=address.pin_code
+       AND NOT EXISTS(SELECT 1 FROM items x WHERE x.vendor_id=v.vendor_id AND x.fulfillment_method='pickup')
+       AND NOT EXISTS(SELECT 1 FROM required n LEFT JOIN public.inventories i ON i.location_id=loc.id AND i.sku_id=n.sku_id
+         WHERE n.vendor_id=v.vendor_id AND COALESCE(i.sellable_qty,0)<n.quantity)
+     UNION ALL
+     SELECT branch.id,loc.id,CASE store_mode WHEN 'pickup' THEN 'Store pickup' ELSE 'Store-managed local delivery' END,
+       CASE WHEN store_mode='pickup' OR v.gross>=coverage.free_delivery_minor THEN 0::bigint ELSE coverage.delivery_fee_minor END,
+       COALESCE(coverage.tax_bps,0),false,NULL::bigint
+     FROM public.store_inventory_locations m
+     JOIN public.inventory_locations loc ON loc.id=m.location_id AND loc.is_active AND loc.kind='store'
+     JOIN public.vendors seller ON seller.id=loc.vendor_id AND seller.id=v.vendor_id
+     JOIN public.local_stores s ON s.id=m.store_id AND s.organization_id=seller.organization_id
+     WHERE p_store IS NOT NULL AND m.store_id=p_store
+       AND NOT EXISTS(SELECT 1 FROM items x WHERE x.vendor_id=v.vendor_id
+         AND ((store_mode='pickup' AND x.fulfillment_method='shipping') OR (store_mode='local_delivery' AND x.fulfillment_method='pickup')))
+       AND (store_mode='pickup' OR (
+         v.gross>=coverage.min_order_minor AND
+         (SELECT SUM(pv.weight_grams*x.stock) FROM items x JOIN public.product_variants pv ON pv.id=x.variant_id
+           WHERE x.vendor_id=v.vendor_id)<=coverage.max_weight_grams AND
+         NOT EXISTS(SELECT 1 FROM items x JOIN public.product_variants pv ON pv.id=x.variant_id
+           WHERE x.vendor_id=v.vendor_id AND (pv.weight_grams IS NULL OR pv.weight_grams<=0 OR NOT (
+              CASE WHEN jsonb_typeof(pv.dimensions_mm->'length')='number' AND jsonb_typeof(pv.dimensions_mm->'width')='number'
+                 AND jsonb_typeof(pv.dimensions_mm->'height')='number'
+                THEN (pv.dimensions_mm->>'length')::numeric BETWEEN 1 AND coverage.max_edge_mm
+                 AND (pv.dimensions_mm->>'width')::numeric BETWEEN 1 AND coverage.max_edge_mm
+                 AND (pv.dimensions_mm->>'height')::numeric BETWEEN 1 AND coverage.max_edge_mm ELSE false END))))
+       )
+       AND NOT EXISTS(SELECT 1 FROM required n LEFT JOIN public.inventories i ON i.location_id=loc.id AND i.sku_id=n.sku_id
+         WHERE n.vendor_id=v.vendor_id AND COALESCE(i.sellable_qty,0)<n.quantity)
+     ORDER BY shipping_minor,id,location_id LIMIT 1
+   ) rate ON true
+ ), totals AS (
+   SELECT SUM(inclusive)::bigint AS subtotal,COALESCE(SUM(inclusive) FILTER(WHERE eligible),0)::bigint AS eligible_gross,
+    COALESCE(SUM(quantity) FILTER(WHERE eligible),0) AS eligible_qty FROM items
+ ), discount AS (
+   SELECT *, CASE WHEN coupon.id IS NULL THEN 0 WHEN coupon.discount_type='free_shipping' THEN 0
+      ELSE LEAST(eligible_gross,COALESCE(coupon.max_discount_minor,eligible_gross),
+       CASE WHEN coupon.discount_type='flat_minor' THEN coupon.discount_value
+         ELSE round(eligible_gross::numeric*LEAST(coupon.discount_value,10000)/10000)::bigint END) END AS coupon_discount
+   FROM totals
+ ), allocation_base AS (
+   SELECT i.*,d.rate_id,d.location_id,d.label,d.shipping_tax_bps,
+    COALESCE(d.shipping_minor,0) AS base_shipping,
+    CASE WHEN coupon.discount_type='free_shipping' AND d.all_eligible THEN 0 ELSE COALESCE(d.shipping_minor,0) END AS shipping,
+    d.can_cod AND d.cod_allowed AND (d.cod_limit_minor IS NULL OR d.gross+d.shipping_minor<=d.cod_limit_minor) AS can_cod,
+    SUM(i.inclusive) OVER (PARTITION BY i.vendor_id ORDER BY i.offer_id) AS vendor_running,
+    SUM(CASE WHEN i.eligible THEN i.inclusive ELSE 0 END) OVER(ORDER BY i.offer_id) AS coupon_running,
+    d.gross AS vendor_gross,dc.coupon_discount,dc.eligible_gross
+   FROM items i JOIN delivery d USING(vendor_id) CROSS JOIN discount dc
+ ), allocated AS (
+   SELECT *,
+    CASE WHEN eligible AND eligible_gross>0 THEN
+      (floor(coupon_discount*coupon_running/eligible_gross)-floor(coupon_discount*(coupon_running-inclusive)/eligible_gross))::bigint
+      ELSE 0 END AS discount_minor,
+    (floor(shipping*vendor_running/vendor_gross)-floor(shipping*(vendor_running-inclusive)/vendor_gross))::bigint AS shipping_minor
+   FROM allocation_base
+ ), final_lines AS (
+   SELECT a.*,inv.id AS inventory_id,
+    round((inclusive-discount_minor)::numeric*gst_rate_bps/(10000+gst_rate_bps))::bigint+
+    round(shipping_minor::numeric*shipping_tax_bps/(10000+shipping_tax_bps))::bigint AS tax_minor
+   FROM allocated a LEFT JOIN public.inventories inv ON inv.location_id=a.location_id AND inv.sku_id=a.sku_id
+ )
+ SELECT jsonb_build_object(
+   'address',destination,'couponId',coupon.id,'couponCode',coupon.code,'subtotalMinor',dc.subtotal::text,
+   'discountMinor',dc.coupon_discount::text,'shippingMinor',SUM(f.shipping_minor)::text,'taxMinor',SUM(f.tax_minor)::text,
+   'totalMinor',SUM(f.inclusive-f.discount_minor+f.shipping_minor)::text,'currency','INR',
+   'canCod',COALESCE(bool_and(f.can_cod),false),'serviceable',bool_and(f.rate_id IS NOT NULL),
+   'couponValid',coupon.id IS NULL OR (dc.eligible_gross>=coupon.min_order_minor AND dc.eligible_gross>0
+      AND (coupon.minimum_quantity IS NULL OR dc.eligible_qty>=coupon.minimum_quantity)
+      AND (coupon.discount_type<>'free_shipping' OR EXISTS(SELECT 1 FROM delivery WHERE all_eligible AND shipping_minor>0))),
+   'couponBenefitMinor',(dc.coupon_discount+COALESCE((SELECT sum(shipping_minor) FROM delivery
+       WHERE coupon.discount_type='free_shipping' AND all_eligible),0))::text,
+   'lines',jsonb_agg((to_jsonb(f)-'coupon_running'-'vendor_running'-'eligible_gross'-'coupon_discount'-'vendor_gross'-'stock'
+       -'base_shipping'-'shipping'-'eligible'-'gross'-'tax_minor'-'shipping_minor'-'discount_minor'-'inclusive')
+      ||jsonb_build_object('subtotalMinor',f.inclusive::text,'discountMinor',f.discount_minor::text,'shippingMinor',f.shipping_minor::text,
+        'taxMinor',f.tax_minor::text,'taxableMinor',(f.inclusive-f.discount_minor+f.shipping_minor-f.tax_minor)::text,
+        'totalMinor',(f.inclusive-f.discount_minor+f.shipping_minor)::text) ORDER BY f.offer_id))
+ INTO result FROM final_lines f CROSS JOIN discount dc GROUP BY dc.subtotal,dc.coupon_discount,dc.eligible_gross,dc.eligible_qty;
+
+ IF NOT (result->>'serviceable')::boolean THEN
+   IF p_store IS NOT NULL THEN
+     RAISE EXCEPTION 'The items do not qualify for the selected branch fulfillment.' USING ERRCODE='TP413';
+   END IF;
+   RAISE EXCEPTION 'No configured delivery option can supply the selected quantities at this PIN.' USING ERRCODE='TP413';
+ END IF;
+ IF NOT (result->>'couponValid')::boolean THEN
+   RAISE EXCEPTION 'The cart does not meet the coupon conditions.' USING ERRCODE='TP409';
+ END IF;
+ IF (result->>'totalMinor')::numeric<=0 OR (result->>'totalMinor')::numeric>999999999999
+ THEN RAISE EXCEPTION 'This order amount is outside supported checkout limits.' USING ERRCODE='TP409'; END IF;
+ RETURN (result-'couponValid'-'serviceable')||jsonb_build_object('selected',to_jsonb(p_selected))||
+   CASE WHEN p_store IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('fulfillment',store_mode,'storeId',p_store) END;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_price_checkout(p_user uuid,p_cart uuid,p_address uuid,p_coupon text,p_selected uuid[] DEFAULT NULL)
+RETURNS jsonb LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ SELECT public.commerce_price_fulfillment(p_user,p_cart,p_address,p_coupon,p_selected,NULL)
+$$;
+
+CREATE TABLE public.store_pickup_windows (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),store_id uuid NOT NULL REFERENCES public.local_stores(id) ON DELETE RESTRICT,
+ starts_at timestamptz NOT NULL,ends_at timestamptz NOT NULL,capacity int NOT NULL CHECK(capacity BETWEEN 1 AND 200),
+ active boolean NOT NULL DEFAULT true,CHECK(ends_at>starts_at AND ends_at<=starts_at+interval '24 hours'),UNIQUE(store_id,starts_at,ends_at)
+);
+CREATE INDEX store_pickup_windows_upcoming ON public.store_pickup_windows(store_id,starts_at,id) WHERE active;
+ALTER TABLE public.store_pickup_windows ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.store_pickup_windows FROM PUBLIC,anon,authenticated;
+
+CREATE TABLE public.store_pickups (
+ vendor_order_id uuid PRIMARY KEY REFERENCES public.vendor_orders(id) ON DELETE RESTRICT,
+ window_id uuid REFERENCES public.store_pickup_windows(id) ON DELETE RESTRICT,
+ starts_at timestamptz,deadline timestamptz NOT NULL,arrival_at timestamptz, code_hash text, code_expires_at timestamptz,
+ attempts smallint NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 5),
+ collected_at timestamptz, expired_at timestamptz,
+ CHECK((code_hash IS NULL)=(code_expires_at IS NULL)),
+ CHECK(collected_at IS NULL OR expired_at IS NULL)
+);
+ALTER TABLE public.store_pickups ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.store_pickups FROM PUBLIC,anon,authenticated;
+
+CREATE INDEX store_pickups_windows ON public.store_pickups(window_id,vendor_order_id) WHERE window_id IS NOT NULL;
+
+CREATE FUNCTION public.commerce_used_pickup_capacity(p_window uuid) RETURNS bigint
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT count(*) FROM public.store_pickups a JOIN public.vendor_orders v ON v.id=a.vendor_order_id
+ WHERE a.window_id=p_window AND v.status IN ('pending_payment','confirmed','processing','ready_for_pickup','delivered')
+$$;
+
+CREATE FUNCTION public.commerce_pickup_window_snapshot(p_store uuid,p_window uuid,p_buffer int) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public AS $$
+DECLARE available_window public.store_pickup_windows;
+BEGIN
+ IF p_window IS NULL THEN RETURN '{}'::jsonb; END IF;
+ SELECT * INTO available_window FROM public.store_pickup_windows
+  WHERE id=p_window AND store_id=p_store AND active AND ends_at>now()+make_interval(mins=>p_buffer);
+ IF NOT FOUND OR public.commerce_used_pickup_capacity(p_window)>=available_window.capacity THEN
+   RAISE EXCEPTION 'The pickup window is full, changed or expired. Choose an available window.' USING ERRCODE='TP409'; END IF;
+ RETURN jsonb_build_object('pickupWindowId',available_window.id,'pickupStartsAt',available_window.starts_at,'pickupEndsAt',available_window.ends_at);
+END $$;
+
+CREATE FUNCTION public.commerce_admin_pickup_window(p_actor uuid,p_store uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE branch public.local_stores; window_record public.store_pickup_windows;
+ starts timestamptz:=(p->>'startsAt')::timestamptz; ends timestamptz:=(p->>'endsAt')::timestamptz;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO branch FROM public.local_stores WHERE id=p_store AND supports_click_and_collect FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF ends<=clock_timestamp() OR ends<=starts OR ends>starts+interval '24 hours'
+    OR NOT COALESCE(public.geo_store_is_open(branch.id,branch.time_zone,ends-interval '1 second'),false)
+    OR EXISTS(SELECT 1 FROM generate_series(starts,ends-interval '1 second',interval '1 minute') checked(slot)
+       WHERE NOT COALESCE(public.geo_store_is_open(branch.id,branch.time_zone,checked.slot),false)) THEN
+   RAISE EXCEPTION 'Choose a future pickup window within the branch opening hours.' USING ERRCODE='22023'; END IF;
+ IF EXISTS(SELECT 1 FROM public.store_pickup_windows existing WHERE existing.store_id=p_store AND existing.active
+      AND existing.starts_at<ends AND existing.ends_at>starts AND (existing.starts_at,existing.ends_at)<>(starts,ends)) THEN
+   RAISE EXCEPTION 'This pickup window overlaps another open window.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.store_pickup_windows(store_id,starts_at,ends_at,capacity,active)
+ VALUES(p_store,starts,ends,(p->>'capacity')::int,(p->>'active')::boolean)
+ ON CONFLICT(store_id,starts_at,ends_at) DO UPDATE SET capacity=EXCLUDED.capacity,active=EXCLUDED.active
+ RETURNING * INTO window_record;
+ PERFORM public.identity_audit(p_actor,'commerce.pickup.window_configured','store_pickup_window',window_record.id,p_request);
+ RETURN jsonb_build_object('id',window_record.id);
+END $$;
+
+CREATE FUNCTION public.commerce_create_branch_checkout(p_user uuid,p_key uuid,p_store uuid,p_selected uuid[],p_address uuid,p_window uuid DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c public.carts; result jsonb; snapshot jsonb; session_id uuid; scope text:='commerce.branch.create';
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('store',p_store,'selected',p_selected,'address',p_address,'windowId',p_window));
+ IF result IS NOT NULL THEN RETURN public.commerce_checkout_state(p_user,(result->>'id')::uuid); END IF;
+ SELECT * INTO c FROM public.carts WHERE user_id=p_user FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Your cart is empty.' USING ERRCODE='TP409'; END IF;
+ IF p_address IS NOT NULL AND p_window IS NOT NULL THEN RAISE invalid_parameter_value; END IF;
+ snapshot:=public.commerce_price_fulfillment(p_user,c.id,p_address,c.applied_coupon_code,p_selected,p_store)||
+   public.commerce_pickup_window_snapshot(p_store,p_window,15);
+ INSERT INTO public.checkout_sessions(customer_id,cart_id,cart_version,fulfillment_store_id,address_id,quote,quote_token,expires_at)
+ VALUES(p_user,c.id,c.version,p_store,p_address,snapshot,encode(sha256(convert_to(snapshot::text,'UTF8')),'hex'),
+   now()+interval '15 minutes') RETURNING id INTO session_id;
+ result:=public.commerce_checkout_state(p_user,session_id);
+ RETURN public.commerce_end_command(p_user,scope,p_key,result);
+END $$;
+
+CREATE FUNCTION public.commerce_create_pickup_checkout(p_user uuid,p_key uuid,p_store uuid,p_selected uuid[])
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT public.commerce_create_branch_checkout(p_user,p_key,p_store,p_selected,NULL)
+$$;
+
+CREATE OR REPLACE FUNCTION public.commerce_confirm_checkout(p_user uuid,p_id uuid,p_key uuid,p_token text,p_method text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE checkout public.checkout_sessions; cart public.carts; snapshot jsonb; result jsonb; order_id_value uuid;
+ scope text:='commerce.checkout.confirm'; line jsonb; needs record; child uuid; payment uuid; deadline timestamptz;
+BEGIN
+ result:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('checkout',p_id,'token',p_token,'method',p_method));
+ IF result IS NOT NULL THEN RETURN public.commerce_checkout_state(p_user,p_id); END IF;
+ SELECT * INTO checkout FROM public.checkout_sessions WHERE id=p_id AND customer_id=p_user FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF checkout.state IN ('awaiting_payment','confirmed') THEN
+   IF NOT EXISTS(SELECT 1 FROM public.orders o WHERE o.checkout_session_id=p_id AND o.payment_method=p_method)
+   THEN RAISE EXCEPTION 'This checkout uses a different payment method.' USING ERRCODE='TP409'; END IF;
+   RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_checkout_state(p_user,p_id));
+ END IF;
+ IF p_method NOT IN ('online','cod') OR checkout.state<>'quoted' OR checkout.expires_at<=clock_timestamp()
+    OR checkout.quote_token<>p_token
+ THEN RAISE EXCEPTION 'Refresh and confirm your checkout quote again.' USING ERRCODE='TP409'; END IF;
+
+ SELECT * INTO cart FROM public.carts WHERE id=checkout.cart_id AND user_id=p_user FOR UPDATE;
+ IF cart.version<>checkout.cart_version OR (checkout.address_id IS NULL AND checkout.fulfillment_store_id IS NULL)
+  OR EXISTS(SELECT 1 FROM public.checkout_sessions WHERE customer_id=p_user AND state='awaiting_payment')
+ THEN RAISE EXCEPTION 'The cart changed or another payment is pending.' USING ERRCODE='TP409'; END IF;
+ -- Freeze offer data before the final comparison. Inventory writes acquire balance locks in location order.
+ PERFORM 1 FROM public.vendor_offers o WHERE o.id IN
+  (SELECT (l->>'offer_id')::uuid FROM jsonb_array_elements(checkout.quote->'lines') l) ORDER BY o.id FOR SHARE;
+ IF checkout.fulfillment_store_id IS NOT NULL THEN
+   PERFORM 1 FROM public.local_stores s JOIN public.organizations o ON o.id=s.organization_id
+     WHERE s.id=checkout.fulfillment_store_id FOR UPDATE OF s FOR SHARE OF o;
+   IF checkout.address_id IS NOT NULL THEN
+     PERFORM 1 FROM public.store_service_areas a JOIN public.addresses b ON b.pin_code=a.pin_code
+       WHERE a.store_id=checkout.fulfillment_store_id AND b.id=checkout.address_id AND b.user_id=p_user FOR SHARE OF a,b;
+   END IF;
+   PERFORM 1 FROM public.store_inventory_locations m JOIN public.inventory_locations l ON l.id=m.location_id
+    WHERE m.store_id=checkout.fulfillment_store_id ORDER BY l.id FOR SHARE OF m,l;
+ END IF;
+ snapshot:=public.commerce_price_fulfillment(p_user,cart.id,checkout.address_id,cart.applied_coupon_code,
+   CASE WHEN jsonb_typeof(checkout.quote->'selected')='array' THEN
+     ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(checkout.quote->'selected')) ELSE NULL END,checkout.fulfillment_store_id)||
+   public.commerce_pickup_window_snapshot(checkout.fulfillment_store_id,(checkout.quote->>'pickupWindowId')::uuid,15);
+ IF snapshot IS DISTINCT FROM checkout.quote THEN
+   RAISE EXCEPTION 'Pricing, available delivery or address changed. Review a new quote.' USING ERRCODE='TP409';
+ END IF;
+ IF p_method='cod' AND NOT (snapshot->>'canCod')::boolean THEN
+   RAISE EXCEPTION 'Cash on delivery is unavailable for this order.' USING ERRCODE='TP409';
+ END IF;
+ IF (snapshot->>'totalMinor')::bigint<=0 THEN
+   RAISE EXCEPTION 'Zero-total marketplace orders require an independently approved payment arrangement.' USING ERRCODE='TP409';
+ END IF;
+ IF p_method='online' AND (snapshot->>'totalMinor')::bigint>9007199254740991 THEN
+   RAISE EXCEPTION 'This order exceeds the payment interoperability limit.' USING ERRCODE='TP409';
+ END IF;
+ PERFORM public.commerce_coupon_reserve(p_user,p_id,snapshot);
+ PERFORM 1 FROM public.inventories i WHERE i.id IN
+   (SELECT (l->>'inventory_id')::uuid FROM jsonb_array_elements(snapshot->'lines') l)
+ ORDER BY i.location_id,i.id FOR UPDATE;
+
+ deadline:=clock_timestamp()+interval '15 minutes';
+ INSERT INTO public.orders(user_id,checkout_session_id,status,payment_method,subtotal_minor,discount_minor,shipping_minor,
+    tax_minor,total_minor,coupon_code,shipping_address_snapshot,placed_at)
+ VALUES(p_user,p_id,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,p_method,
+   (snapshot->>'subtotalMinor')::bigint,(snapshot->>'discountMinor')::bigint,(snapshot->>'shippingMinor')::bigint,
+   (snapshot->>'taxMinor')::bigint,(snapshot->>'totalMinor')::bigint,snapshot->>'couponCode',snapshot->'address',
+   CASE WHEN p_method='cod' THEN now() END) RETURNING id INTO order_id_value;
+
+ FOR needs IN SELECT (l->>'inventory_id')::uuid AS stock_id,SUM((l->>'stock_quantity')::numeric) AS quantity
+   FROM jsonb_array_elements(snapshot->'lines') l GROUP BY 1 ORDER BY 1
+ LOOP
+   UPDATE public.inventories i SET reserved_qty=i.reserved_qty+needs.quantity,version=i.version+1
+    WHERE i.id=needs.stock_id AND i.sellable_qty>=needs.quantity;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Stock changed while preparing this order.' USING ERRCODE='TP411'; END IF;
+   INSERT INTO public.inventory_reservations(inventory_id,order_id,checkout_session_id,quantity,expires_at,status)
+    VALUES(needs.stock_id,order_id_value,p_id,needs.quantity,deadline,'active');
+   PERFORM public.commerce_record_movement(needs.stock_id,'reserve',-needs.quantity,order_id_value,p_user);
+ END LOOP;
+
+ INSERT INTO public.vendor_orders(order_id,vendor_id,status,subtotal_minor,discount_minor,shipping_minor,tax_minor,total_minor,delivery_snapshot)
+ SELECT order_id_value,(l->>'vendor_id')::uuid,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,
+   SUM((l->>'subtotalMinor')::bigint),SUM((l->>'discountMinor')::bigint),SUM((l->>'shippingMinor')::bigint),
+   SUM((l->>'taxMinor')::bigint),SUM((l->>'totalMinor')::bigint),
+   jsonb_build_object('rateId',l->>'rate_id','locationId',l->>'location_id','label',l->>'label','seller',l->>'seller')||
+     CASE WHEN checkout.fulfillment_store_id IS NULL THEN '{}'::jsonb ELSE
+       jsonb_build_object('method',snapshot->>'fulfillment','storeId',checkout.fulfillment_store_id) END
+ FROM jsonb_array_elements(snapshot->'lines') l GROUP BY l->>'vendor_id',l->>'rate_id',l->>'location_id',l->>'label',l->>'seller';
+ IF snapshot->>'pickupWindowId' IS NOT NULL THEN
+   INSERT INTO public.store_pickups(vendor_order_id,window_id,starts_at,deadline) SELECT v.id,
+     (snapshot->>'pickupWindowId')::uuid,(snapshot->>'pickupStartsAt')::timestamptz,(snapshot->>'pickupEndsAt')::timestamptz
+     FROM public.vendor_orders v WHERE v.order_id=order_id_value;
+   INSERT INTO public.background_jobs(job_type,payload,run_after) SELECT 'commerce.pickup_expire',
+     jsonb_build_object('vendorOrderId',v.id),(snapshot->>'pickupEndsAt')::timestamptz FROM public.vendor_orders v WHERE v.order_id=order_id_value;
+ END IF;
+ FOR line IN SELECT value FROM jsonb_array_elements(snapshot->'lines') LOOP
+   SELECT id INTO child FROM public.vendor_orders WHERE order_id=order_id_value AND vendor_id=(line->>'vendor_id')::uuid;
+   INSERT INTO public.order_items(order_id,vendor_order_id,offer_id,variant_id,title_snapshot,sku_snapshot,quantity,unit_price_minor,
+      tax_rate_bps,tax_minor,line_total_minor,commerce_snapshot,inventory_id,stock_quantity)
+   VALUES(order_id_value,child,(line->>'offer_id')::uuid,(line->>'variant_id')::uuid,line->>'title',line->>'sku',
+    (line->>'quantity')::numeric,(line->>'unit_price')::bigint,(line->>'gst_rate_bps')::int,(line->>'taxMinor')::bigint,
+    (line->>'totalMinor')::bigint,line,(line->>'inventory_id')::uuid,(line->>'stock_quantity')::numeric);
+ END LOOP;
+ INSERT INTO public.payments(payer_user_id,source_domain,source_id,provider,amount_minor,status,intent_state)
+ VALUES(p_user,'product_order',order_id_value,CASE WHEN p_method='cod' THEN 'cash_on_delivery' ELSE 'razorpay' END,
+    (snapshot->>'totalMinor')::bigint,CASE WHEN p_method='cod' THEN 'pending' ELSE 'created' END,
+    CASE WHEN p_method='cod' THEN NULL ELSE 'queued' END) RETURNING id INTO payment;
+ UPDATE public.checkout_sessions SET state=CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'awaiting_payment' END,
+  expires_at=deadline WHERE id=p_id;
+ INSERT INTO public.order_status_history(order_id,to_status,actor_id)
+ VALUES(order_id_value,CASE WHEN p_method='cod' THEN 'confirmed' ELSE 'pending_payment' END,p_user);
+ IF p_method='online' THEN
+   INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.payment_intent',jsonb_build_object('paymentId',payment));
+   INSERT INTO public.background_jobs(job_type,payload,run_after) VALUES('commerce.expire',jsonb_build_object('checkoutId',p_id),deadline);
+ ELSE
+   INSERT INTO public.coupon_redemptions(coupon_id,user_id,order_id,discount_applied_minor)
+    SELECT coupon_id,p_user,order_id_value,discount_minor FROM public.commerce_coupon_holds WHERE checkout_id=p_id;
+   UPDATE public.commerce_coupon_holds SET state='redeemed' WHERE checkout_id=p_id;
+   DELETE FROM public.cart_items ci WHERE ci.cart_id=cart.id AND ci.id IN
+      (SELECT (l->>'line_id')::uuid FROM jsonb_array_elements(snapshot->'lines') l);
+   UPDATE public.carts SET version=version+1,applied_coupon_code=NULL WHERE id=cart.id;
+   PERFORM public.commerce_notify_order(order_id_value,'commerce.order.confirmed','Order confirmed','Payment is due on delivery.');
+ END IF;
+ RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_checkout_state(p_user,p_id));
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_fulfill_order(p_actor uuid,p_org uuid,p_child uuid,p_action text,p_payload jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE child public.vendor_orders; parent public.orders; vendor uuid; next_status text; line record; shipment_id uuid;
+BEGIN
+ IF p_action='customer-received' THEN
+   IF p_org IS NOT NULL OR p_actor IS NULL THEN RAISE insufficient_privilege; END IF;
+ ELSIF p_org IS NULL THEN
+   IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ ELSIF p_action IN ('delivered','delivery-failed','out-for-delivery','rto') THEN
+   RAISE insufficient_privilege;
+ ELSE vendor:=public.market_vendor(p_actor,p_org,'commerce.fulfill');
+ END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child AND (vendor IS NULL OR vendor_id=vendor);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id AND checkout_session_id IS NOT NULL
+   AND (p_action<>'customer-received' OR user_id=p_actor) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ IF child.delivery_snapshot->>'method'='pickup' AND p_action<>'process' THEN
+   RAISE EXCEPTION 'This order must use the store pickup workflow.' USING ERRCODE='TP409';
+ END IF;
+ IF p_action='customer-received' THEN
+   IF child.delivery_snapshot->>'method' IS DISTINCT FROM 'local_delivery' THEN RETURN NULL; END IF;
+   IF child.status='delivered' THEN RETURN jsonb_build_object('id',p_child,'status','delivered'); END IF;
+   IF child.status NOT IN ('shipped','out_for_delivery') THEN
+     RAISE EXCEPTION 'The order is not out for delivery.' USING ERRCODE='TP409'; END IF;
+   p_action:='delivered';
+ ELSIF child.delivery_snapshot->>'method'='local_delivery' THEN
+   IF p_action IN ('delivered','ready') THEN
+     RAISE EXCEPTION 'Use customer-confirmed local delivery.' USING ERRCODE='TP409'; END IF;
+   IF p_action='ship' THEN
+      p_payload:=jsonb_build_object('tracking',child.vendor_order_number,'carrier','Store-managed delivery','reason','Branch recorded local dispatch');
+   END IF;
+ END IF;
+ next_status:=CASE WHEN child.status='confirmed' AND p_action='process' THEN 'processing'
+   WHEN child.status IN ('confirmed','processing') AND p_action='pack' THEN 'packed'
+   WHEN child.status='packed' AND p_action='ready' THEN 'ready_for_pickup'
+   WHEN child.status IN ('packed','ready_for_pickup') AND p_action='ship' THEN 'shipped'
+   WHEN child.status='shipped' AND p_action='out-for-delivery' THEN 'out_for_delivery'
+   WHEN child.status IN ('shipped','out_for_delivery','delivery_failed') AND p_action='delivered' THEN 'delivered'
+   WHEN child.status IN ('shipped','out_for_delivery') AND p_action='delivery-failed' THEN 'delivery_failed'
+   WHEN child.status IN ('shipped','out_for_delivery','delivery_failed') AND p_action='rto' THEN 'returned_to_origin' END;
+ IF next_status IS NULL THEN RAISE EXCEPTION 'This fulfillment transition is unavailable.' USING ERRCODE='TP409'; END IF;
+ IF p_action='ship' THEN
+   IF NULLIF(p_payload->>'tracking','') IS NULL OR NULLIF(p_payload->>'carrier','') IS NULL THEN
+     RAISE EXCEPTION 'Enter the real carrier and tracking number.' USING ERRCODE='22023'; END IF;
+   INSERT INTO public.shipments(vendor_order_id,carrier_code,tracking_number,carrier_url,status)
+    VALUES(p_child,p_payload->>'carrier',p_payload->>'tracking',p_payload->>'trackingUrl','picked_up') RETURNING id INTO shipment_id;
+   FOR line IN SELECT r.id,r.inventory_id,r.quantity FROM public.inventory_reservations r
+     JOIN public.inventories i ON i.id=r.inventory_id JOIN public.vendor_orders c ON c.vendor_id=i.vendor_id
+     WHERE r.order_id=parent.id AND c.id=p_child AND r.status='active'
+     ORDER BY i.location_id,i.id FOR UPDATE OF i
+   LOOP
+     UPDATE public.inventories i SET available_qty=i.available_qty-line.quantity,reserved_qty=i.reserved_qty-line.quantity,version=i.version+1
+       WHERE i.id=line.inventory_id AND i.reserved_qty>=line.quantity;
+     IF NOT FOUND THEN RAISE EXCEPTION 'A stock hold requires reconciliation before dispatch.' USING ERRCODE='TP409'; END IF;
+     UPDATE public.inventory_reservations SET status='committed' WHERE id=line.id;
+     PERFORM public.commerce_record_movement(line.inventory_id,'commit_sale',-line.quantity,parent.id,p_actor);
+   END LOOP;
+ ELSIF p_action IN ('delivered','out-for-delivery','delivery-failed','rto') THEN
+   UPDATE public.shipments SET status=CASE p_action WHEN 'delivered' THEN 'delivered' WHEN 'out-for-delivery' THEN 'out_for_delivery'
+      WHEN 'rto' THEN 'rto_delivered' ELSE 'failed' END,delivered_at=CASE WHEN p_action='delivered' THEN now() END
+    WHERE vendor_order_id=p_child RETURNING id INTO shipment_id;
+ END IF;
+ IF shipment_id IS NOT NULL THEN
+   INSERT INTO public.shipment_events(shipment_id,event_code,description,occurred_at)
+   VALUES(shipment_id,p_action,p_payload->>'reason',now());
+ END IF;
+ UPDATE public.vendor_orders SET status=next_status,package_snapshot=CASE WHEN p_action='pack' THEN p_payload-'reason' ELSE package_snapshot END,
+   delivered_at=CASE WHEN p_action='delivered' THEN now() ELSE delivered_at END WHERE id=p_child;
+ INSERT INTO public.order_status_history(order_id,vendor_order_id,from_status,to_status,actor_id,notes)
+ VALUES(parent.id,p_child,child.status,next_status,p_actor,p_payload->>'reason');
+ PERFORM public.commerce_refresh_order_state(parent.id);
+ PERFORM public.identity_audit(p_actor,'commerce.fulfillment.'||next_status,'vendor_order',p_child,p_request);
+ PERFORM public.commerce_notify_order(parent.id,'commerce.fulfillment.'||next_status,'Order status updated',
+   'Open your order to see the latest fulfillment status.');
+ RETURN jsonb_build_object('id',p_child,'status',next_status,'shipmentId',shipment_id);
+END $$;
+
+CREATE FUNCTION public.commerce_store_pickup(p_actor uuid,p_org uuid,p_child uuid,p_action text,p_hash text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE child public.vendor_orders; parent public.orders; pickup public.store_pickups; line record;
+ seller uuid; refund uuid; charge uuid; ready_until timestamptz;
+BEGIN
+ IF p_action NOT IN ('ready','issue','collect','expire','arrival') THEN RAISE insufficient_privilege; END IF;
+ IF p_action IN ('ready','collect') THEN seller:=public.market_vendor(p_actor,p_org,'commerce.fulfill'); END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child AND delivery_snapshot->>'method'='pickup'
+   AND (p_action NOT IN ('ready','collect') OR vendor_id=seller);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO parent FROM public.orders
+   WHERE id=child.order_id AND (p_action NOT IN ('issue','arrival') OR user_id=p_actor) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ SELECT * INTO pickup FROM public.store_pickups WHERE vendor_order_id=p_child FOR UPDATE;
+ IF p_action='ready' THEN
+   IF pickup.vendor_order_id IS NOT NULL AND child.status='ready_for_pickup' THEN
+     RETURN jsonb_build_object('id',p_child,'status',child.status,'deadline',pickup.deadline);
+   END IF;
+   IF child.status NOT IN ('confirmed','processing') THEN
+     RAISE EXCEPTION 'This order cannot be prepared for collection.' USING ERRCODE='TP409'; END IF;
+   ready_until:=COALESCE(pickup.deadline,clock_timestamp()+interval '48 hours');
+   IF ready_until<=clock_timestamp() THEN RAISE EXCEPTION 'This pickup window has expired.' USING ERRCODE='TP409'; END IF;
+   INSERT INTO public.store_pickups(vendor_order_id,deadline) VALUES(p_child,ready_until) ON CONFLICT(vendor_order_id) DO NOTHING;
+   UPDATE public.vendor_orders SET status='ready_for_pickup' WHERE id=p_child;
+   INSERT INTO public.order_status_history(order_id,vendor_order_id,from_status,to_status,actor_id)
+    VALUES(parent.id,p_child,child.status,'ready_for_pickup',p_actor);
+   IF pickup.window_id IS NULL THEN
+     INSERT INTO public.background_jobs(job_type,payload,run_after)
+      VALUES('commerce.pickup_expire',jsonb_build_object('vendorOrderId',p_child),ready_until);
+   END IF;
+   PERFORM public.commerce_refresh_order_state(parent.id);
+   PERFORM public.commerce_notify_order(parent.id,'commerce.pickup.ready','Ready for pickup','Open your order for store pickup details.');
+   PERFORM public.identity_audit(p_actor,'commerce.pickup.ready','vendor_order',p_child,p_request);
+   RETURN jsonb_build_object('id',p_child,'status','ready_for_pickup','deadline',ready_until);
+ END IF;
+ IF p_action='expire' THEN
+   IF (child.status<>'ready_for_pickup' AND (pickup.window_id IS NULL OR child.status NOT IN ('confirmed','processing')))
+     OR pickup.deadline>clock_timestamp() OR pickup.deadline IS NULL OR parent.placed_at IS NULL THEN
+     RETURN jsonb_build_object('id',p_child,'status',child.status);
+   END IF;
+ ELSE
+   IF child.status<>'ready_for_pickup' OR pickup.deadline<=clock_timestamp() OR pickup.attempts>=5 THEN
+     RAISE EXCEPTION 'Collection verification is unavailable. Contact support for assistance.' USING ERRCODE='TP409'; END IF;
+   IF pickup.starts_at>clock_timestamp() THEN
+     RAISE EXCEPTION 'Collection verification opens at the scheduled start.' USING ERRCODE='TP409'; END IF;
+   IF p_action='arrival' THEN
+     IF pickup.arrival_at IS NULL THEN
+       UPDATE public.store_pickups SET arrival_at=now() WHERE vendor_order_id=p_child;
+       INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+        SELECT o.owner_user_id,'order','Customer at the pickup counter','Verify collection using the customer’s code.',
+          '/identity/vendor/orders/'||p_child,jsonb_build_object('vendorOrderId',p_child)
+        FROM public.vendors v JOIN public.organizations o ON o.id=v.organization_id WHERE v.id=child.vendor_id;
+       PERFORM public.identity_audit(p_actor,'commerce.pickup.arrival','vendor_order',p_child,p_request);
+     END IF;
+     RETURN jsonb_build_object('id',p_child,'arrivalRecorded',true);
+   END IF;
+   IF p_hash IS NULL OR p_hash !~ '^[0-9a-f]{64}$' THEN RAISE invalid_parameter_value; END IF;
+   IF p_action='issue' THEN
+     ready_until:=least(pickup.deadline,clock_timestamp()+interval '10 minutes');
+     UPDATE public.store_pickups SET code_hash=p_hash,code_expires_at=ready_until WHERE vendor_order_id=p_child;
+     RETURN jsonb_build_object('id',p_child,'expiresAt',ready_until);
+   END IF;
+   IF pickup.code_hash IS NULL OR pickup.code_expires_at<=clock_timestamp() THEN
+     RAISE EXCEPTION 'Ask the customer to generate a current pickup code.' USING ERRCODE='TP409'; END IF;
+   IF pickup.code_hash IS DISTINCT FROM p_hash THEN
+     UPDATE public.store_pickups SET attempts=attempts+1 WHERE vendor_order_id=p_child;
+     RETURN jsonb_build_object('id',p_child,'verified',false,'attemptsRemaining',4-pickup.attempts);
+   END IF;
+ END IF;
+
+ FOR line IN SELECT r.id,r.inventory_id,r.quantity FROM public.inventory_reservations r
+   JOIN public.inventories i ON i.id=r.inventory_id AND i.vendor_id=child.vendor_id
+   WHERE r.order_id=parent.id AND r.status='active' ORDER BY i.location_id,i.id FOR UPDATE OF i
+ LOOP
+   UPDATE public.inventories SET available_qty=available_qty-CASE WHEN p_action='collect' THEN line.quantity ELSE 0 END,
+      reserved_qty=reserved_qty-line.quantity,version=version+1 WHERE id=line.inventory_id AND reserved_qty>=line.quantity;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Pickup stock needs reconciliation.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.inventory_reservations SET status=CASE WHEN p_action='collect' THEN 'committed' ELSE 'released' END WHERE id=line.id;
+   PERFORM public.commerce_record_movement(line.inventory_id,CASE WHEN p_action='collect' THEN 'commit_sale' ELSE 'release' END,
+     CASE WHEN p_action='collect' THEN -line.quantity ELSE line.quantity END,parent.id,p_actor);
+ END LOOP;
+ IF p_action='collect' THEN
+   UPDATE public.store_pickups SET collected_at=now(),code_hash=NULL,code_expires_at=NULL WHERE vendor_order_id=p_child;
+   UPDATE public.vendor_orders SET status='delivered',delivered_at=now() WHERE id=p_child;
+ ELSE
+   SELECT payment_id INTO charge FROM public.commerce_captures WHERE order_id=parent.id AND applied;
+   FOR line IN SELECT id,line_total_minor FROM public.order_items WHERE vendor_order_id=p_child AND cancelled_at IS NULL ORDER BY id LOOP
+     refund:=public.commerce_open_refund(charge,'cancel:'||line.id,line.line_total_minor,'Uncollected store pickup',parent.user_id,line.id,NULL);
+     UPDATE public.order_items SET cancelled_at=now() WHERE id=line.id;
+   END LOOP;
+   UPDATE public.store_pickups SET expired_at=now(),code_hash=NULL,code_expires_at=NULL WHERE vendor_order_id=p_child;
+   UPDATE public.vendor_orders SET status='cancelled' WHERE id=p_child;
+ END IF;
+ INSERT INTO public.order_status_history(order_id,vendor_order_id,from_status,to_status,actor_id,notes)
+  VALUES(parent.id,p_child,child.status,CASE WHEN p_action='collect' THEN 'delivered' ELSE 'cancelled' END,
+    p_actor,CASE WHEN p_action='collect' THEN 'Pickup verified' ELSE 'Pickup expired' END);
+ PERFORM public.commerce_refresh_order_state(parent.id);
+ PERFORM public.identity_audit(p_actor,CASE WHEN p_action='collect' THEN 'commerce.pickup.collected' ELSE 'commerce.pickup.expired' END,
+   'vendor_order',p_child,p_request);
+ PERFORM public.commerce_notify_order(parent.id,'commerce.pickup.'||p_action,'Store pickup updated','Open your order to see the latest status.');
+ RETURN jsonb_build_object('id',p_child,'verified',p_action='collect','status',CASE WHEN p_action='collect' THEN 'collected' ELSE 'expired' END);
+END $$;
+
+CREATE FUNCTION public.commerce_pickup_command(p_actor uuid,p_org uuid,p_child uuid,p_action text,p_hash text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF p_actor IS NULL OR p_action NOT IN ('issue','ready','collect','arrival') THEN RAISE insufficient_privilege; END IF;
+ RETURN public.commerce_store_pickup(p_actor,p_org,p_child,p_action,p_hash,p_request);
+END $$;
+
+CREATE FUNCTION public.commerce_expire_pickup(p_child uuid) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT public.commerce_store_pickup(NULL,NULL,p_child,'expire',NULL,NULL)
+$$;
+
+CREATE FUNCTION public.commerce_customer_pickup(p_user uuid,p_child uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('id',v.id,'storeId',v.delivery_snapshot->>'storeId','deadline',s.deadline,'startsAt',s.starts_at,'arrivalAt',s.arrival_at,
+   'status',CASE WHEN s.collected_at IS NOT NULL THEN 'collected' WHEN s.expired_at IS NOT NULL THEN 'expired' ELSE v.status END)
+ FROM public.vendor_orders v JOIN public.orders o ON o.id=v.order_id
+ LEFT JOIN public.store_pickups s ON s.vendor_order_id=v.id
+ WHERE v.id=p_child AND o.user_id=p_user AND v.delivery_snapshot->>'method'='pickup'
+$$;
+
+CREATE FUNCTION public.commerce_reschedule_pickup(p_user uuid,p_child uuid,p_key uuid,p_window uuid,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE parent public.orders; child public.vendor_orders; scheduled public.store_pickups; store_id uuid;
+ snapshot jsonb; starts timestamptz; ends timestamptz; scope text:='commerce.pickup.reschedule'; cached jsonb;
+BEGIN
+ cached:=public.commerce_begin_command(p_user,scope,p_key,jsonb_build_object('pickup',p_child,'window',p_window));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT v.* INTO child FROM public.vendor_orders v JOIN public.orders o ON o.id=v.order_id AND o.user_id=p_user
+  WHERE v.id=p_child AND v.delivery_snapshot->>'method'='pickup';
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ store_id:=(child.delivery_snapshot->>'storeId')::uuid;
+ PERFORM 1 FROM public.local_stores WHERE id=store_id AND supports_click_and_collect FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'This branch is unavailable for rescheduling.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO parent FROM public.orders WHERE id=child.order_id FOR UPDATE;
+ SELECT * INTO child FROM public.vendor_orders WHERE id=p_child FOR UPDATE;
+ SELECT * INTO scheduled FROM public.store_pickups WHERE vendor_order_id=p_child FOR UPDATE;
+ IF child.status NOT IN ('confirmed','processing','ready_for_pickup') OR scheduled.deadline<=clock_timestamp()
+ THEN RAISE EXCEPTION 'The pickup can no longer be rescheduled.' USING ERRCODE='TP409'; END IF;
+ IF scheduled.window_id=p_window THEN
+   RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_customer_pickup(p_user,p_child));
+ END IF;
+ snapshot:=public.commerce_pickup_window_snapshot(store_id,p_window,0);
+ starts:=(snapshot->>'pickupStartsAt')::timestamptz; ends:=(snapshot->>'pickupEndsAt')::timestamptz;
+ INSERT INTO public.store_pickups(vendor_order_id,window_id,starts_at,deadline) VALUES(p_child,p_window,starts,ends)
+ ON CONFLICT(vendor_order_id) DO UPDATE SET window_id=EXCLUDED.window_id,starts_at=EXCLUDED.starts_at,
+  deadline=EXCLUDED.deadline,code_hash=NULL,code_expires_at=NULL,arrival_at=NULL;
+ INSERT INTO public.background_jobs(job_type,payload,run_after)
+  VALUES('commerce.pickup_expire',jsonb_build_object('vendorOrderId',p_child),ends);
+ PERFORM public.identity_audit(p_user,'commerce.pickup.rescheduled','vendor_order',p_child,p_request,jsonb_build_object('pickupWindowId',p_window));
+ PERFORM public.commerce_notify_order(parent.id,'commerce.pickup.rescheduled','Store pickup time changed','Open your order to see the new pickup window.');
+ RETURN public.commerce_end_command(p_user,scope,p_key,public.commerce_customer_pickup(p_user,p_child));
+END $$;
+
+REVOKE ALL ON FUNCTION public.commerce_price_fulfillment(uuid,uuid,uuid,text,uuid[],uuid),
+ public.commerce_create_pickup_checkout(uuid,uuid,uuid,uuid[]),
+ public.commerce_create_branch_checkout(uuid,uuid,uuid,uuid[],uuid,uuid),
+ public.commerce_used_pickup_capacity(uuid),public.commerce_reschedule_pickup(uuid,uuid,uuid,uuid,text),
+ public.commerce_pickup_window_snapshot(uuid,uuid,int),public.commerce_admin_pickup_window(uuid,uuid,jsonb,text),
+ public.commerce_store_pickup(uuid,uuid,uuid,text,text,text),
+ public.commerce_pickup_command(uuid,uuid,uuid,text,text,text),
+ public.commerce_expire_pickup(uuid),public.commerce_customer_pickup(uuid,uuid) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_create_pickup_checkout(uuid,uuid,uuid,uuid[]),
+   public.commerce_pickup_command(uuid,uuid,uuid,text,text,text),public.commerce_customer_pickup(uuid,uuid) TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_expire_pickup(uuid) TO tailorpath_worker;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.commerce_local_delivery_setup(p_actor uuid,p_store uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE destination public.store_service_areas;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ PERFORM 1 FROM public.local_stores WHERE id=p_store FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ INSERT INTO public.store_service_areas(store_id,pin_code,delivery_fee_minor,min_order_minor,free_delivery_minor,tax_bps,
+   max_weight_grams,max_edge_mm,max_active_orders,local_delivery_active)
+ VALUES(p_store,p->>'pin',(p->>'feeMinor')::bigint,(p->>'minimumMinor')::bigint,(p->>'freeAboveMinor')::bigint,
+   (p->>'taxBps')::int,(p->>'maxWeightGrams')::int,(p->>'maxEdgeMm')::int,(p->>'maxActiveOrders')::int,(p->>'active')::boolean)
+ ON CONFLICT(store_id,pin_code) DO UPDATE SET (delivery_fee_minor,min_order_minor,free_delivery_minor,tax_bps,
+   max_weight_grams,max_edge_mm,max_active_orders,local_delivery_active)=(EXCLUDED.delivery_fee_minor,EXCLUDED.min_order_minor,EXCLUDED.free_delivery_minor,
+   EXCLUDED.tax_bps,EXCLUDED.max_weight_grams,EXCLUDED.max_edge_mm,EXCLUDED.max_active_orders,EXCLUDED.local_delivery_active)
+ RETURNING * INTO destination;
+ UPDATE public.local_stores SET supports_local_delivery=EXISTS(SELECT 1 FROM public.store_service_areas sc
+   WHERE sc.store_id=p_store AND sc.local_delivery_active) WHERE id=p_store;
+ PERFORM public.identity_audit(p_actor,'commerce.local_delivery.configured','store',p_store,p_request);
+ RETURN to_jsonb(destination);
+END $$;
+
+REVOKE ALL ON FUNCTION public.commerce_local_delivery_setup(uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_create_branch_checkout(uuid,uuid,uuid,uuid[],uuid,uuid),
+   public.commerce_local_delivery_setup(uuid,uuid,jsonb,text),public.commerce_admin_pickup_window(uuid,uuid,jsonb,text) TO tailorpath_api;
+  CREATE POLICY local_pickup_windows_api ON public.store_pickup_windows FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.store_pickup_windows TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.commerce_reschedule_pickup(uuid,uuid,uuid,uuid,text),
+    public.commerce_used_pickup_capacity(uuid) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.commerce_local_package(p_actor uuid,p_store uuid,p_variant uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'commerce.operations') THEN RAISE insufficient_privilege; END IF;
+ PERFORM 1 FROM public.local_stores WHERE id=p_store FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ UPDATE public.product_variants v SET weight_grams=(p->>'weightGrams')::int,dimensions_mm=p->'dimensionsMm'
+ WHERE v.id=p_variant AND EXISTS (SELECT 1 FROM public.local_store_offers offer
+   WHERE offer.store_id=p_store AND offer.variant_id=v.id);
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'commerce.local_delivery.package_saved','product_variant',p_variant,p_request);
+ RETURN jsonb_build_object('id',p_variant);
+END $$;
+REVOKE ALL ON FUNCTION public.commerce_local_package(uuid,uuid,uuid,jsonb,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.commerce_local_package(uuid,uuid,uuid,jsonb,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.commerce_require_collected_pickup_invoice() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.kind='invoice' AND EXISTS(SELECT 1 FROM public.vendor_orders v WHERE v.id=NEW.vendor_order_id
+   AND v.delivery_snapshot->>'method'='pickup' AND v.status<>'delivered')
+ THEN RAISE EXCEPTION 'Verify collection before issuing the pickup invoice.' USING ERRCODE='TP409'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER commerce_pickup_invoice_after_collection BEFORE INSERT ON public.commerce_invoice_documents
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_require_collected_pickup_invoice();
+REVOKE ALL ON FUNCTION public.commerce_require_collected_pickup_invoice() FROM PUBLIC,anon,authenticated;
+-- <<< END MIGRATION: 0049_hyperlocal_fulfillment.sql
+
+-- >>> BEGIN MIGRATION: 0050_tailor_marketplace.sql
+-- Publish only an approved organization's public business records. The view has no residential address or coordinates.
+CREATE VIEW public.market_tailors AS
+ SELECT o.id,t.id AS business_id,t.business_name AS name,t.city,
+   t.studio_settings->>'publicDescription' AS description,t.specializations
+ FROM public.tailor_businesses t JOIN public.organizations o ON o.id=t.organization_id
+ WHERE o.is_active AND o.verification_status='approved' AND o.org_type IN ('tailor_business','boutique')
+   AND t.studio_settings->'publicListed'='true'::jsonb;
+REVOKE ALL ON public.market_tailors FROM PUBLIC,anon,authenticated;
+ALTER TABLE public.tailor_businesses ADD COLUMN marketplace_daily_capacity integer
+ CHECK (marketplace_daily_capacity BETWEEN 1 AND 200);
+
+-- Reuse the legacy request and Studio quotation records. Legacy data remains outside the new submit flow.
+ALTER TABLE public.tailoring_requests ALTER COLUMN tailor_business_id DROP NOT NULL,ALTER COLUMN garment_type_id DROP NOT NULL,
+ ADD COLUMN marketplace_version int,ADD COLUMN desired_date date,ADD COLUMN expires_at timestamptz;
+CREATE UNIQUE INDEX marketplace_requests_order ON public.tailoring_requests(converted_tailoring_order_id)
+ WHERE converted_tailoring_order_id IS NOT NULL AND marketplace_version IS NOT NULL;
+ALTER TABLE public.tailoring_requests DROP CONSTRAINT tailoring_requests_status_check;
+ALTER TABLE public.tailoring_requests ADD CHECK(status IN ('requested','consultation_scheduled','quoted','accepted','declined',
+ 'converted_to_order','cancelled','draft','submitted','withdrawn'));
+CREATE INDEX marketplace_requests_customer ON public.tailoring_requests(customer_id,id) WHERE marketplace_version IS NOT NULL;
+
+CREATE TABLE public.tailoring_request_items (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),request_id uuid NOT NULL REFERENCES public.tailoring_requests(id) ON DELETE CASCADE,
+ position smallint NOT NULL CHECK(position BETWEEN 1 AND 20),
+ garment_type_id uuid NOT NULL REFERENCES public.garment_types(id),quantity int NOT NULL CHECK(quantity BETWEEN 1 AND 50),
+ preferences jsonb NOT NULL DEFAULT '{}',UNIQUE(request_id,position)
+);
+CREATE TABLE public.tailoring_request_recipients (
+ request_id uuid NOT NULL REFERENCES public.tailoring_requests(id) ON DELETE RESTRICT,
+ business_id uuid NOT NULL REFERENCES public.tailor_businesses(id) ON DELETE RESTRICT,
+ active boolean NOT NULL DEFAULT true,
+ PRIMARY KEY(request_id,business_id)
+);
+CREATE INDEX tailoring_request_recipient_business ON public.tailoring_request_recipients(business_id,request_id);
+ALTER TABLE public.tailoring_request_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tailoring_request_recipients ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE public.studio_quotes ALTER COLUMN order_id DROP NOT NULL,
+ ADD COLUMN marketplace_request_id uuid,ADD COLUMN marketplace_business_id uuid,
+ ADD FOREIGN KEY(marketplace_request_id,marketplace_business_id) REFERENCES public.tailoring_request_recipients(request_id,business_id),
+ ADD CHECK((marketplace_request_id IS NULL)=(marketplace_business_id IS NULL)),
+ ADD CHECK(order_id IS NOT NULL OR marketplace_request_id IS NOT NULL);
+CREATE UNIQUE INDEX marketplace_quote_versions ON public.studio_quotes(marketplace_request_id,marketplace_business_id,version)
+ WHERE marketplace_request_id IS NOT NULL;
+CREATE UNIQUE INDEX marketplace_quote_accepted_once ON public.studio_quotes(marketplace_request_id)
+ WHERE marketplace_request_id IS NOT NULL AND status IN ('accepted','converted');
+ALTER TABLE public.studio_quotes DROP CONSTRAINT studio_quotes_status_check;
+ALTER TABLE public.studio_quotes ADD CHECK(status IN ('draft','shared','viewed','accepted','rejected','superseded','converted'));
+
+-- Reuse linked CRM contacts; legacy unlinked customers are never matched by unverified phone alone.
+CREATE INDEX marketplace_customer_link ON public.tailor_customers(tailor_business_id,linked_profile_id)
+ WHERE linked_profile_id IS NOT NULL AND deleted_at IS NULL;
+
+CREATE FUNCTION public.market_tailoring_request(p_actor uuid,p_id uuid,p_key uuid,p_action text,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.tailoring_requests; cached jsonb; scope text:='marketplace.tailoring.request:'||p_action;
+BEGIN
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('id',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF p_action='create' THEN
+   INSERT INTO public.tailoring_requests(customer_id,status,notes,desired_date,marketplace_version)
+   VALUES(p_actor,'draft',COALESCE(p->>'notes',''),(p->>'desiredDate')::date,1) RETURNING * INTO r;
+ ELSE
+   SELECT * INTO r FROM public.tailoring_requests WHERE id=p_id AND customer_id=p_actor AND marketplace_version IS NOT NULL FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF r.marketplace_version IS DISTINCT FROM (p->>'version')::int OR r.status NOT IN ('draft','submitted') THEN
+     RAISE EXCEPTION 'Refresh this request before changing it.' USING ERRCODE='TP409'; END IF;
+   IF p_action='edit' THEN
+     UPDATE public.tailoring_requests SET notes=COALESCE(p->>'notes',''),desired_date=(p->>'desiredDate')::date,status='draft',
+       expires_at=NULL,marketplace_version=marketplace_version+1 WHERE id=r.id RETURNING * INTO r;
+     UPDATE public.tailoring_request_recipients SET active=false WHERE request_id=r.id;
+     UPDATE public.studio_quotes SET status='superseded' WHERE marketplace_request_id=r.id AND status IN ('draft','shared','viewed');
+     DELETE FROM public.tailoring_request_items WHERE request_id=r.id;
+   ELSIF p_action='submit' AND r.status='draft' THEN
+     IF NOT EXISTS(SELECT 1 FROM public.tailoring_request_items WHERE request_id=r.id) OR
+        (r.desired_date IS NOT NULL AND r.desired_date<(now() AT TIME ZONE 'Asia/Kolkata')::date) THEN
+       RAISE EXCEPTION 'Add garments and choose a current completion date.' USING ERRCODE='22023'; END IF;
+     INSERT INTO public.tailoring_request_recipients(request_id,business_id)
+       SELECT r.id,t.business_id FROM public.market_tailors t WHERE t.id=ANY(ARRAY(
+         SELECT value::uuid FROM jsonb_array_elements_text(p->'tailorIds')))
+       ON CONFLICT(request_id,business_id) DO UPDATE SET active=true;
+     IF NOT FOUND OR (SELECT count(*) FROM public.tailoring_request_recipients WHERE request_id=r.id AND active)<>jsonb_array_length(p->'tailorIds') THEN
+       RAISE EXCEPTION 'One or more tailors are no longer accepting marketplace requests.' USING ERRCODE='TP409'; END IF;
+     UPDATE public.tailoring_requests SET status='submitted',marketplace_version=marketplace_version+1,
+       expires_at=now()+interval '14 days' WHERE id=r.id RETURNING * INTO r;
+     INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+       SELECT o.owner_user_id,'order','New tailoring request','Open Studio to review the garment requirements.',
+         '/studio/marketplace',jsonb_build_object('requestId',r.id)
+       FROM public.tailoring_request_recipients x JOIN public.tailor_businesses t ON t.id=x.business_id
+       JOIN public.organizations o ON o.id=t.organization_id WHERE x.request_id=r.id AND x.active;
+   ELSIF p_action='withdraw' THEN
+     UPDATE public.tailoring_requests SET status='withdrawn',marketplace_version=marketplace_version+1 WHERE id=r.id RETURNING * INTO r;
+     UPDATE public.studio_quotes SET status='superseded' WHERE marketplace_request_id=r.id AND status IN ('draft','shared','viewed');
+   ELSE RAISE EXCEPTION 'This request action is unavailable.' USING ERRCODE='TP409';
+   END IF;
+ END IF;
+ IF p_action IN ('create','edit') THEN
+   INSERT INTO public.tailoring_request_items(request_id,position,garment_type_id,quantity,preferences)
+     SELECT r.id,position,(item->>'garmentTypeId')::uuid,(item->>'quantity')::int,item-'garmentTypeId'-'quantity'
+     FROM jsonb_array_elements(p->'items') WITH ORDINALITY AS payload(item,position)
+     JOIN public.garment_types g ON g.id=(item->>'garmentTypeId')::uuid AND g.is_active;
+   IF (SELECT count(*) FROM public.tailoring_request_items WHERE request_id=r.id)<>jsonb_array_length(p->'items')
+   THEN RAISE EXCEPTION 'Choose currently active garment types.' USING ERRCODE='22023'; END IF;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.request.'||p_action,'tailoring_request',r.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,
+   jsonb_build_object('id',r.id,'status',r.status,'version',r.marketplace_version));
+END $$;
+
+CREATE FUNCTION public.market_tailoring_quote(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; r public.tailoring_requests; q public.studio_quotes;
+ items jsonb; total bigint; tax_rate integer; cached jsonb; scope text:='marketplace.tailoring.quote:'||p_org;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.orders');
+ IF b IS NULL THEN RAISE insufficient_privilege; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('requestId',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT request.* INTO r FROM public.tailoring_requests request JOIN public.tailoring_request_recipients x ON x.request_id=request.id
+   WHERE request.id=p_id AND x.business_id=b AND x.active FOR UPDATE OF request;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF r.status<>'submitted' OR r.expires_at<=clock_timestamp() OR (p->>'dueDate')::date<(now() AT TIME ZONE 'Asia/Kolkata')::date THEN
+   RAISE EXCEPTION 'This request or completion date has expired.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO q FROM public.studio_quotes WHERE marketplace_request_id=r.id AND marketplace_business_id=b ORDER BY version DESC LIMIT 1;
+ IF COALESCE(q.version,0) IS DISTINCT FROM (p->>'previousVersion')::int THEN
+   RAISE EXCEPTION 'Another quote revision exists. Refresh before submitting.' USING ERRCODE='TP409'; END IF;
+ SELECT COALESCE((studio_settings->>'taxBps')::int,0) INTO tax_rate FROM public.tailor_businesses WHERE id=b FOR SHARE;
+ WITH commercial AS (
+   SELECT i.id,i.position,i.garment_type_id,g.name,i.quantity,i.preferences,
+     COALESCE(l.unit_price_minor,g.default_base_price_minor) AS base,
+     COALESCE((SELECT sum(value::bigint) FROM jsonb_each_text(charges->'extras')),0)::bigint AS additions,
+     COALESCE((charges->>'discountMinor')::bigint,0) AS discount,charges->'extras' AS extras
+   FROM public.tailoring_request_items i JOIN public.garment_types g ON g.id=i.garment_type_id AND g.is_active
+   JOIN LATERAL (SELECT value AS charges FROM jsonb_array_elements(p->'lines') WHERE value->>'itemId'=i.id::text) quoted ON true
+   LEFT JOIN public.studio_price_list l ON l.business_id=b AND l.garment_type_id=g.id WHERE i.request_id=r.id
+ ), priced AS (
+   SELECT *,base*quantity+additions-discount AS gross FROM commercial
+ )
+ SELECT jsonb_agg(jsonb_build_object('itemId',id,'garmentTypeId',garment_type_id,'title',name,'quantity',quantity,
+   'preferences',preferences,'baseMinor',base::text,'extras',extras,'additionsMinor',additions::text,'discountMinor',discount::text,
+   'totalMinor',gross::text,'taxMinor',round(gross::numeric*tax_rate/(10000+tax_rate))::text) ORDER BY position),
+   sum(gross)::bigint INTO items,total FROM priced HAVING bool_and(gross>=0);
+ IF items IS NULL OR jsonb_array_length(items)<>(SELECT count(*) FROM public.tailoring_request_items WHERE request_id=r.id)
+   OR jsonb_array_length(items)<>jsonb_array_length(p->'lines') OR total<=0 OR total>999999999999 THEN
+   RAISE EXCEPTION 'Quote every requested garment with an applicable price.' USING ERRCODE='22023'; END IF;
+ UPDATE public.studio_quotes SET status='superseded' WHERE id=q.id AND status IN ('shared','viewed');
+ INSERT INTO public.studio_quotes(marketplace_request_id,marketplace_business_id,version,status,terms,valid_until,created_by,snapshot)
+ VALUES(r.id,b,COALESCE(q.version,0)+1,'shared',p->>'terms',least(r.expires_at,now()+make_interval(days=>(p->>'validDays')::int)),p_actor,
+   jsonb_build_object('garments',items,'dueDate',p->>'dueDate','alterationPolicy',p->>'alterationPolicy',
+     'trials',p->'trials','totalMinor',total::text,'taxBps',tax_rate,'currency','INR','advanceMinor','0'))
+ RETURNING * INTO q;
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+   VALUES(r.customer_id,'order','Tailoring quotation received','Review the itemized price and completion date.',
+     '/tailoring/requests/'||r.id,jsonb_build_object('requestId',r.id));
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.quote.submitted','studio_quote',q.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',q.id,'version',q.version,'status',q.status));
+END $$;
+
+CREATE OR REPLACE FUNCTION public.studio_guard_quote() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF TG_OP='DELETE' OR
+   (to_jsonb(NEW)-'status'-'approved_at'-'approval_note'-'order_id')<>(to_jsonb(OLD)-'status'-'approved_at'-'approval_note'-'order_id') OR
+   (NEW.order_id IS DISTINCT FROM OLD.order_id AND NOT (OLD.order_id IS NULL AND NEW.order_id IS NOT NULL
+      AND OLD.marketplace_request_id IS NOT NULL AND OLD.status IN ('shared','viewed') AND NEW.status='accepted'))
+ THEN RAISE EXCEPTION 'Quotation versions are immutable.' USING ERRCODE='23514'; END IF;
+ RETURN NEW;
+END $$;
+
+CREATE FUNCTION public.market_confirm_tailoring(p_actor uuid,p_quote uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.tailoring_requests; q public.studio_quotes; b public.tailor_businesses; profile public.profiles;
+ customer uuid; phone_conflict boolean; order_record jsonb; garments jsonb; order_id_value uuid;
+ due_date date; scope text:='marketplace.tailoring.decision'; cached jsonb;
+BEGIN
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('quoteId',p_quote));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT request.* INTO r FROM public.tailoring_requests request
+   JOIN public.studio_quotes offer ON offer.marketplace_request_id=request.id
+   WHERE offer.id=p_quote AND request.customer_id=p_actor FOR UPDATE OF request;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO q FROM public.studio_quotes WHERE id=p_quote FOR UPDATE;
+ IF (p->>'action')='accept' AND q.status='converted' AND q.order_id=r.converted_tailoring_order_id THEN
+   RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',q.id,'status','accepted','orderId',q.order_id));
+ END IF;
+ IF r.status<>'submitted' OR r.expires_at<=clock_timestamp() OR q.valid_until<=clock_timestamp() OR
+     q.status NOT IN ('shared','viewed') OR q.version IS DISTINCT FROM (p->>'version')::int THEN
+   RAISE EXCEPTION 'This quotation is no longer available.' USING ERRCODE='TP409'; END IF;
+ IF (p->>'action') IN ('view','reject') THEN
+   UPDATE public.studio_quotes SET status=CASE WHEN p->>'action'='view' THEN 'viewed' ELSE 'rejected' END WHERE id=q.id;
+   PERFORM public.identity_audit(p_actor,'marketplace.tailoring.quote.'||(p->>'action'),'studio_quote',q.id,p_request);
+   RETURN public.commerce_end_command(p_actor,scope,p_key,
+     jsonb_build_object('id',q.id,'status',CASE WHEN p->>'action'='view' THEN 'viewed' ELSE 'rejected' END));
+ END IF;
+ IF p->>'action' IS DISTINCT FROM 'accept' OR (p->>'shareContact')::boolean IS DISTINCT FROM true OR
+     q.snapshot->>'totalMinor' IS DISTINCT FROM p->>'totalMinor' OR q.snapshot->>'advanceMinor' IS DISTINCT FROM '0'
+ THEN RAISE EXCEPTION 'Confirm the exact price and contact sharing before booking.' USING ERRCODE='TP409'; END IF;
+
+ -- Lock the Studio business row while checking capacity and linking the CRM contact.
+ SELECT t.* INTO b FROM public.tailor_businesses t JOIN public.market_tailors mt ON mt.business_id=t.id
+   WHERE t.id=q.marketplace_business_id FOR UPDATE OF t;
+ IF NOT FOUND OR b.marketplace_daily_capacity IS NULL THEN
+   RAISE EXCEPTION 'The tailor has not configured marketplace booking capacity.' USING ERRCODE='TP409'; END IF;
+ due_date:=(q.snapshot->>'dueDate')::date;
+ IF due_date<(now() AT TIME ZONE 'Asia/Kolkata')::date OR (
+   SELECT COALESCE(sum(g.quantity),0) FROM public.tailoring_orders o
+    JOIN public.tailoring_order_items g ON g.tailoring_order_id=o.id AND g.item_status<>'cancelled'
+    WHERE o.tailor_business_id=b.id AND (o.delivery_due_at AT TIME ZONE 'Asia/Kolkata')::date=due_date
+      AND o.status NOT IN ('cancelled','draft')
+      AND EXISTS(SELECT 1 FROM public.tailoring_requests linked WHERE linked.converted_tailoring_order_id=o.id
+        AND linked.marketplace_version IS NOT NULL)
+ )+(SELECT sum((value->>'quantity')::integer) FROM jsonb_array_elements(q.snapshot->'garments'))>b.marketplace_daily_capacity
+ THEN RAISE EXCEPTION 'The proposed completion date is no longer available.' USING ERRCODE='TP409'; END IF;
+
+ SELECT * INTO profile FROM public.profiles WHERE id=p_actor AND account_status='active';
+ IF NOT FOUND OR profile.phone_e164 IS NULL OR NOT profile.phone_verified THEN
+   RAISE EXCEPTION 'A verified phone number is required for the Studio booking contact.' USING ERRCODE='TP409'; END IF;
+ SELECT count(*)<>1,(array_agg(id))[1] INTO phone_conflict,customer FROM public.tailor_customers
+   WHERE tailor_business_id=b.id AND linked_profile_id=p_actor AND deleted_at IS NULL;
+ IF phone_conflict AND customer IS NOT NULL THEN
+   RAISE EXCEPTION 'Studio must resolve duplicate linked customer records before booking.' USING ERRCODE='TP409'; END IF;
+ IF customer IS NULL THEN
+   INSERT INTO public.tailor_customers(tailor_business_id,linked_profile_id,full_name,phone_e164)
+   VALUES(b.id,p_actor,profile.full_name,profile.phone_e164) ON CONFLICT(tailor_business_id,phone_e164) DO NOTHING
+   RETURNING id INTO customer;
+   IF customer IS NULL THEN RAISE EXCEPTION 'Studio must verify the existing phone record before booking.' USING ERRCODE='TP409'; END IF;
+ END IF;
+
+ SELECT jsonb_agg((value-'preferences'-'extras'-'itemId'-'taxMinor'-'totalMinor'-'baseMinor')||
+   jsonb_build_object('fit',value->'preferences'->'fit','fabric',value->'preferences'->'fabricSource',
+     'instructions',value->'preferences'->'instructions','customization',jsonb_strip_nulls(jsonb_build_object(
+       'neckline',value->'preferences'->'neckline','sleeve',value->'preferences'->'sleeve'))))
+ INTO garments FROM jsonb_array_elements(q.snapshot->'garments') WITH ORDINALITY;
+ order_record:=public.studio_create_order(q.created_by,b.organization_id,q.id,
+   jsonb_build_object('customerId',customer,'priority','normal','dueAt',(due_date+time '18:00') AT TIME ZONE 'Asia/Kolkata',
+     'notes',r.notes,'garments',garments),p_request);
+ order_id_value:=(order_record->>'id')::uuid;
+ IF order_id_value IS NULL OR order_record->>'totalMinor' IS DISTINCT FROM q.snapshot->>'totalMinor' OR EXISTS(
+   SELECT garment_type_id,quantity,pricing_snapshot->>'baseMinor',pricing_snapshot->>'totalMinor',pricing_snapshot->>'taxMinor'
+   FROM public.tailoring_order_items WHERE tailoring_order_id=order_id_value
+   EXCEPT ALL
+   SELECT (value->>'garmentTypeId')::uuid,(value->>'quantity')::int,value->>'baseMinor',value->>'totalMinor',value->>'taxMinor'
+   FROM jsonb_array_elements(q.snapshot->'garments')
+ ) THEN RAISE EXCEPTION 'Studio pricing changed. Ask for a fresh quotation.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.studio_quotes SET order_id=order_id_value,status='accepted',approved_at=now() WHERE id=q.id;
+ PERFORM public.studio_confirm_order(q.created_by,b.organization_id,order_id_value,1,p_request);
+ UPDATE public.studio_quotes SET status='superseded' WHERE marketplace_request_id=r.id AND id<>q.id AND status IN ('draft','shared','viewed');
+ UPDATE public.tailoring_requests SET status='converted_to_order',tailor_business_id=b.id,
+   converted_tailoring_order_id=order_id_value,marketplace_version=marketplace_version+1 WHERE id=r.id;
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+   VALUES(p_actor,'order','Tailoring booking confirmed','Track your garments and appointments from the order.',
+     '/tailoring/bookings/'||order_id_value,jsonb_build_object('orderId',order_id_value));
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.quote.accepted','studio_quote',q.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',q.id,'status','accepted','orderId',order_id_value));
+END $$;
+
+CREATE FUNCTION public.market_tailoring_capacity(p_actor uuid,p_org uuid,p_capacity int,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.settings');
+ IF b IS NULL THEN RETURN NULL; END IF;
+ UPDATE public.tailor_businesses SET marketplace_daily_capacity=p_capacity WHERE id=b;
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.capacity.saved','tailor_business',b,p_request);
+ RETURN jsonb_build_object('id',b,'dailyCapacity',p_capacity);
+END $$;
+
+REVOKE ALL ON public.tailoring_requests,public.tailoring_request_items,public.tailoring_request_recipients FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.market_tailoring_request(uuid,uuid,uuid,text,jsonb,text),
+ public.market_tailoring_quote(uuid,uuid,uuid,uuid,jsonb,text),public.market_confirm_tailoring(uuid,uuid,uuid,jsonb,text),
+ public.market_tailoring_capacity(uuid,uuid,int,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY market_request_api ON public.tailoring_requests FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY market_request_item_api ON public.tailoring_request_items FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY market_request_recipient_api ON public.tailoring_request_recipients FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.market_tailors,public.tailoring_requests,public.tailoring_request_items,public.tailoring_request_recipients TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.market_tailoring_request(uuid,uuid,uuid,text,jsonb,text),
+   public.market_tailoring_quote(uuid,uuid,uuid,uuid,jsonb,text),public.market_confirm_tailoring(uuid,uuid,uuid,jsonb,text),
+   public.market_tailoring_capacity(uuid,uuid,int,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE TABLE public.tailoring_quote_messages (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),quote_id uuid NOT NULL REFERENCES public.studio_quotes(id),
+ actor_id uuid NOT NULL REFERENCES public.profiles(id),from_customer boolean NOT NULL,
+ message text NOT NULL CHECK(char_length(message) BETWEEN 1 AND 1200),created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX tailoring_quote_message_order ON public.tailoring_quote_messages(quote_id,id);
+ALTER TABLE public.tailoring_quote_messages ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.tailoring_quote_messages FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.market_tailoring_quote_access(p_actor uuid,p_org uuid,p_quote uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.studio_quotes q JOIN public.tailoring_requests r ON r.id=q.marketplace_request_id
+   JOIN public.tailor_businesses b ON b.id=q.marketplace_business_id
+   JOIN public.tailoring_request_recipients recipient ON recipient.request_id=r.id AND recipient.business_id=b.id
+   WHERE q.id=p_quote AND (r.customer_id=p_actor OR (
+      b.organization_id=p_org AND public.identity_org_permission(p_actor,p_org,'studio.orders')
+      AND recipient.active AND (
+         (r.status='submitted' AND r.expires_at>now()) OR
+         (r.status='converted_to_order' AND r.tailor_business_id=b.id)
+      )
+   )))
+$$;
+CREATE FUNCTION public.market_tailoring_message(p_actor uuid,p_org uuid,p_quote uuid,p_key uuid,p_message text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.tailoring_requests; q public.studio_quotes; saved uuid; own boolean; recipient uuid; cached jsonb;
+ scope text:='marketplace.tailoring.message';
+BEGIN
+ IF NOT public.market_tailoring_quote_access(p_actor,p_org,p_quote) THEN RETURN NULL; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('quoteId',p_quote,'message',p_message));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT request.* INTO r FROM public.tailoring_requests request JOIN public.studio_quotes offer ON offer.marketplace_request_id=request.id
+  WHERE offer.id=p_quote FOR UPDATE OF request;
+ SELECT * INTO q FROM public.studio_quotes WHERE id=p_quote;
+ IF NOT public.market_tailoring_quote_access(p_actor,p_org,p_quote) THEN RETURN NULL; END IF;
+ IF r.status<>'submitted' OR r.expires_at<=clock_timestamp() OR q.valid_until<=clock_timestamp() OR q.status NOT IN ('shared','viewed') THEN
+   RAISE EXCEPTION 'This quotation is closed to new messages.' USING ERRCODE='TP409'; END IF;
+ IF (SELECT count(*) FROM public.tailoring_quote_messages WHERE quote_id=p_quote)>=100 THEN
+   RAISE EXCEPTION 'This quotation reached its clarification limit.' USING ERRCODE='TP409'; END IF;
+ own:=r.customer_id=p_actor;
+ INSERT INTO public.tailoring_quote_messages(quote_id,actor_id,from_customer,message)
+ VALUES(q.id,p_actor,own,p_message) RETURNING id INTO saved;
+ SELECT CASE WHEN own THEN o.owner_user_id ELSE r.customer_id END INTO recipient
+ FROM public.tailor_businesses t JOIN public.organizations o ON o.id=t.organization_id WHERE t.id=q.marketplace_business_id;
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ VALUES(recipient,'order','New quotation clarification','Open the quotation to read the message.',
+   CASE WHEN own THEN '/studio/marketplace' ELSE '/tailoring/requests/'||r.id END,jsonb_build_object('quoteId',q.id));
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.clarified','studio_quote',q.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved));
+END $$;
+
+REVOKE ALL ON FUNCTION public.market_tailoring_quote_access(uuid,uuid,uuid),
+ public.market_tailoring_message(uuid,uuid,uuid,uuid,text,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY tailoring_quote_message_api ON public.tailoring_quote_messages FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.tailoring_quote_messages TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.market_tailoring_quote_access(uuid,uuid,uuid),
+   public.market_tailoring_message(uuid,uuid,uuid,uuid,text,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0050_tailor_marketplace.sql
+
+-- >>> BEGIN MIGRATION: 0051_tailoring_customer_operations.sql
+CREATE TABLE public.tailoring_request_attachments (
+ id uuid PRIMARY KEY,request_id uuid NOT NULL REFERENCES public.tailoring_requests(id) ON DELETE RESTRICT,
+ object_path text NOT NULL UNIQUE,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX tailoring_attachment_request ON public.tailoring_request_attachments(request_id,id);
+ALTER TABLE public.tailoring_request_attachments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.tailoring_request_attachments FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.market_attach_tailoring_reference(p_user uuid,p_request uuid,p_media uuid,p_trace text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ PERFORM 1 FROM public.tailoring_requests WHERE id=p_request AND customer_id=p_user AND marketplace_version IS NOT NULL
+   AND status='draft' FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF (SELECT count(*) FROM public.tailoring_request_attachments WHERE request_id=p_request)>=8
+ THEN RAISE EXCEPTION 'A request can have at most eight reference images.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.tailoring_request_attachments(id,request_id,object_path)
+ VALUES(p_media,p_request,'tailoring-request/'||p_request::text||'/'||p_media::text);
+ PERFORM public.identity_audit(p_user,'marketplace.tailoring.reference.attached','tailoring_request',p_request,p_trace);
+ RETURN jsonb_build_object('id',p_media);
+END $$;
+
+CREATE FUNCTION public.market_tailoring_reference_access(p_user uuid,p_org uuid,p_request uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(
+  SELECT 1 FROM public.tailoring_requests r WHERE r.id=p_request AND marketplace_version IS NOT NULL AND (
+   r.customer_id=p_user OR (
+    p_org IS NOT NULL AND public.identity_org_permission(p_user,p_org,'studio.orders')
+      AND EXISTS(SELECT 1 FROM public.tailoring_request_recipients x
+        JOIN public.tailor_businesses t ON t.id=x.business_id
+        JOIN public.organizations o ON o.id=t.organization_id AND o.is_active AND o.verification_status='approved'
+        WHERE x.request_id=r.id AND x.active AND t.organization_id=p_org AND (
+          (r.status='submitted' AND r.expires_at>now()) OR
+          (r.status='converted_to_order' AND r.tailor_business_id=t.id)
+        ))
+   )
+  )
+ )
+$$;
+
+CREATE TABLE public.tailoring_marketplace_cases (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),order_id uuid NOT NULL REFERENCES public.tailoring_orders(id),
+ garment_id uuid NOT NULL REFERENCES public.tailoring_order_items(id),reason text NOT NULL,
+ description text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),
+ status text NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','acknowledged','closed')),
+ UNIQUE(garment_id)
+);
+CREATE INDEX tailoring_case_order ON public.tailoring_marketplace_cases(order_id,id);
+ALTER TABLE public.tailoring_marketplace_cases ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.tailoring_marketplace_cases FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.market_tailoring_alteration(p_customer uuid,p_order uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.tailoring_requests; c_id uuid; cached jsonb; scope text:='marketplace.tailoring.alteration';
+BEGIN
+ cached:=public.commerce_begin_command(p_customer,scope,p_key,p||jsonb_build_object('order',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO r FROM public.tailoring_requests WHERE converted_tailoring_order_id=p_order AND customer_id=p_customer
+  AND marketplace_version IS NOT NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF NOT EXISTS(SELECT 1 FROM public.tailoring_order_items g WHERE g.tailoring_order_id=p_order
+   AND g.id=(p->>'garmentId')::uuid AND g.item_status='delivered')
+ THEN RAISE EXCEPTION 'Choose a delivered garment for an alteration review.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.tailoring_marketplace_cases(order_id,garment_id,reason,description)
+ VALUES(p_order,(p->>'garmentId')::uuid,p->>'reason',p->>'description') RETURNING id INTO c_id;
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ SELECT o.owner_user_id,'order','Garment alteration requested','Review the request and agreed alteration terms in Studio.',
+   '/studio/marketplace',jsonb_build_object('caseId',c_id)
+ FROM public.tailor_businesses t JOIN public.organizations o ON o.id=t.organization_id WHERE t.id=r.tailor_business_id;
+ PERFORM public.identity_audit(p_customer,'marketplace.tailoring.alteration.requested','tailoring_case',c_id,p_request);
+ RETURN public.commerce_end_command(p_customer,scope,p_key,jsonb_build_object('id',c_id,'status','requested'));
+END $$;
+
+CREATE FUNCTION public.market_review_tailoring_alteration(p_actor uuid,p_org uuid,p_case uuid,p_status text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; c public.tailoring_marketplace_cases;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.orders');
+ SELECT x.* INTO c FROM public.tailoring_marketplace_cases x JOIN public.tailoring_orders o ON o.id=x.order_id
+   WHERE x.id=p_case AND o.tailor_business_id=b FOR UPDATE OF x;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF NOT ((c.status='requested' AND p_status='acknowledged') OR (c.status='acknowledged' AND p_status='closed'))
+ THEN RAISE EXCEPTION 'This alteration transition is unavailable.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.tailoring_marketplace_cases SET status=p_status WHERE id=p_case;
+ PERFORM public.identity_audit(p_actor,'marketplace.tailoring.alteration.'||p_status,'tailoring_case',p_case,p_request);
+ RETURN jsonb_build_object('id',p_case,'status',p_status);
+END $$;
+
+CREATE FUNCTION public.market_notify_tailoring_appointment() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.tailoring_order_id IS NOT NULL AND (TG_OP='INSERT' OR OLD.status IS DISTINCT FROM NEW.status OR OLD.scheduled_at IS DISTINCT FROM NEW.scheduled_at) THEN
+  INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+   SELECT r.customer_id,'order','Tailoring appointment updated','Open your garment booking to review the appointment.',
+     '/tailoring/bookings/'||NEW.tailoring_order_id,jsonb_build_object('orderId',NEW.tailoring_order_id)
+   FROM public.tailoring_requests r WHERE r.converted_tailoring_order_id=NEW.tailoring_order_id AND r.marketplace_version IS NOT NULL;
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER market_notify_tailoring_appointment AFTER INSERT OR UPDATE OF status,scheduled_at ON public.appointments
+ FOR EACH ROW EXECUTE FUNCTION public.market_notify_tailoring_appointment();
+
+REVOKE ALL ON FUNCTION public.market_attach_tailoring_reference(uuid,uuid,uuid,text),
+ public.market_tailoring_reference_access(uuid,uuid,uuid),public.market_tailoring_alteration(uuid,uuid,uuid,jsonb,text),
+ public.market_review_tailoring_alteration(uuid,uuid,uuid,text,text),public.market_notify_tailoring_appointment()
+ FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY marketplace_attachment_api ON public.tailoring_request_attachments FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY marketplace_cases_api ON public.tailoring_marketplace_cases FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.tailoring_request_attachments,public.tailoring_marketplace_cases,
+   public.studio_garment_events,public.studio_material_events TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.market_attach_tailoring_reference(uuid,uuid,uuid,text),
+   public.market_tailoring_reference_access(uuid,uuid,uuid),public.market_tailoring_alteration(uuid,uuid,uuid,jsonb,text),
+   public.market_review_tailoring_alteration(uuid,uuid,uuid,text,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0051_tailoring_customer_operations.sql
+
+-- >>> BEGIN MIGRATION: 0052_marketplace_measurement_consent.sql
+-- Consent is scoped to one order and garment. Grant payloads never enter quote or discovery projections.
+CREATE TABLE public.marketplace_measurement_grants (
+ garment_id uuid PRIMARY KEY REFERENCES public.tailoring_order_items(id) ON DELETE RESTRICT,
+ order_id uuid NOT NULL REFERENCES public.tailoring_orders(id) ON DELETE RESTRICT,
+ template_id uuid NOT NULL REFERENCES public.measurement_templates(id),
+ unit text NOT NULL CHECK(unit IN ('in','cm','mm')),values jsonb NOT NULL,
+ revision int NOT NULL CHECK(revision>0),shared_at timestamptz NOT NULL DEFAULT now(),revoked_at timestamptz
+);
+ALTER TABLE public.marketplace_measurement_grants ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.marketplace_measurement_grants FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.market_measurement_share(p_user uuid,p_order uuid,p_garment uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE garment public.tailoring_order_items; grant_row public.marketplace_measurement_grants; template public.measurement_templates;
+ field record; definition jsonb; measure numeric; measure_unit text:=p->>'unit'; current_revision int;
+BEGIN
+ SELECT g.* INTO garment FROM public.tailoring_requests r JOIN public.tailoring_order_items g ON g.tailoring_order_id=r.converted_tailoring_order_id
+   WHERE r.customer_id=p_user AND r.marketplace_version IS NOT NULL AND r.converted_tailoring_order_id=p_order AND g.id=p_garment FOR UPDATE OF g;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO grant_row FROM public.marketplace_measurement_grants WHERE garment_id=p_garment FOR UPDATE;
+ current_revision:=COALESCE(grant_row.revision,0);
+ IF current_revision IS DISTINCT FROM (p->>'revision')::int THEN
+   RAISE EXCEPTION 'Refresh the measurement grant before changing it.' USING ERRCODE='TP409'; END IF;
+ IF p->>'action'='revoke' THEN
+   IF current_revision=0 THEN RETURN NULL; END IF;
+   UPDATE public.marketplace_measurement_grants SET revoked_at=now(),revision=revision+1,values='{}' WHERE garment_id=p_garment;
+ ELSE
+   IF p->>'action' IS DISTINCT FROM 'share' OR garment.item_status NOT IN ('measurement_pending','confirmed') THEN
+     RAISE EXCEPTION 'Measurements can be shared before production starts.' USING ERRCODE='TP409'; END IF;
+   SELECT m.* INTO template FROM public.measurement_templates m WHERE m.id=(p->>'templateId')::uuid
+    AND m.garment_type_id=garment.garment_type_id AND m.is_system AND m.tailor_business_id IS NULL;
+   IF NOT FOUND THEN RAISE EXCEPTION 'Choose a system template for this garment.' USING ERRCODE='22023'; END IF;
+   IF jsonb_typeof(p->'values') IS DISTINCT FROM 'object' OR p->'values'='{}' THEN RAISE invalid_parameter_value; END IF;
+   FOR field IN SELECT key,value FROM jsonb_each_text(p->'values') LOOP
+     SELECT value INTO definition FROM jsonb_array_elements(template.fields) WHERE value->>'key'=field.key;
+     measure:=public.studio_measurement_microns(field.value,measure_unit);
+     IF definition IS NULL OR measure IS NULL OR measure<=0
+      OR measure<public.studio_measurement_microns(definition->>'min',template.unit)
+      OR measure>public.studio_measurement_microns(definition->>'max',template.unit)
+     THEN RAISE EXCEPTION 'A shared field does not match this garment template.' USING ERRCODE='22023'; END IF;
+   END LOOP;
+   INSERT INTO public.marketplace_measurement_grants(garment_id,order_id,template_id,unit,values,revision)
+    VALUES(p_garment,p_order,template.id,measure_unit,p->'values',1)
+    ON CONFLICT(garment_id) DO UPDATE SET template_id=EXCLUDED.template_id,unit=EXCLUDED.unit,
+      values=EXCLUDED.values,revision=marketplace_measurement_grants.revision+1,revoked_at=NULL,shared_at=now();
+ END IF;
+ PERFORM public.identity_audit(p_user,'marketplace.measurements.'||(p->>'action'),'tailoring_order_item',p_garment,p_request);
+ RETURN jsonb_build_object('id',p_garment,'revision',current_revision+1,'shared',p->>'action'='share');
+END $$;
+
+CREATE FUNCTION public.market_measurement_view(p_user uuid,p_org uuid,p_order uuid,p_garment uuid)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE linked record; grant_row public.marketplace_measurement_grants; own boolean; options jsonb;
+BEGIN
+ SELECT r.customer_id,o.tailor_business_id,g.garment_type_id INTO linked FROM public.tailoring_requests r
+ JOIN public.tailoring_orders o ON o.id=r.converted_tailoring_order_id
+ JOIN public.tailoring_order_items g ON g.tailoring_order_id=o.id AND g.id=p_garment
+ WHERE o.id=p_order AND r.marketplace_version IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ own:=linked.customer_id=p_user;
+ IF NOT own AND (p_org IS NULL OR public.studio_business(p_user,p_org,'studio.measurements') IS DISTINCT FROM linked.tailor_business_id)
+ THEN RETURN NULL; END IF;
+ SELECT * INTO grant_row FROM public.marketplace_measurement_grants WHERE garment_id=p_garment AND order_id=p_order;
+ IF NOT own AND (grant_row.garment_id IS NULL OR grant_row.revoked_at IS NOT NULL) THEN RETURN NULL; END IF;
+ IF own THEN
+   SELECT COALESCE(jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,'fields',t.fields,'unit',t.unit)),'[]')
+    INTO options FROM (SELECT id,name,fields,unit FROM public.measurement_templates
+      WHERE garment_type_id=linked.garment_type_id AND is_system AND tailor_business_id IS NULL
+      ORDER BY template_version DESC,id LIMIT 12) t;
+ END IF;
+ RETURN jsonb_build_object('id',p_garment,'templates',options,'templateId',grant_row.template_id,'unit',grant_row.unit,
+   'revision',COALESCE(grant_row.revision,0),'shared',grant_row.garment_id IS NOT NULL AND grant_row.revoked_at IS NULL,
+   'values',COALESCE(grant_row.values,'{}'),'sharedAt',grant_row.shared_at);
+END $$;
+
+REVOKE ALL ON FUNCTION public.market_measurement_share(uuid,uuid,uuid,jsonb,text),
+ public.market_measurement_view(uuid,uuid,uuid,uuid) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.market_measurement_share(uuid,uuid,uuid,jsonb,text),
+   public.market_measurement_view(uuid,uuid,uuid,uuid) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.market_measurement_record(p_actor uuid,p_org uuid,p_order uuid,p_garment uuid,p_key uuid,p_version integer,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; grant_row public.marketplace_measurement_grants; o public.tailoring_orders;
+ g public.tailoring_order_items; saved jsonb; cached jsonb; scope text:='marketplace.measurements.record:'||p_org;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.measurements');
+ IF b IS NULL THEN RAISE insufficient_privilege; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('orderId',p_order,'garmentId',p_garment,'version',p_version));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO o FROM public.tailoring_orders WHERE id=p_order AND tailor_business_id=b FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO g FROM public.tailoring_order_items WHERE id=p_garment AND tailoring_order_id=p_order FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO grant_row FROM public.marketplace_measurement_grants WHERE order_id=p_order AND garment_id=p_garment FOR UPDATE;
+ IF NOT FOUND OR grant_row.revoked_at IS NOT NULL OR g.item_status<>'measurement_pending' OR g.version<>p_version THEN
+    RAISE EXCEPTION 'Refresh the garment and its measurement grant before recording.' USING ERRCODE='TP409'; END IF;
+ saved:=public.studio_measurement_save(p_actor,p_org,o.tailor_customer_id,NULL,p_key,
+   jsonb_build_object('templateId',grant_row.template_id,'unit',grant_row.unit,'values',grant_row.values,
+     'label','Customer-shared garment measurements','measuredOn',grant_row.shared_at::date,'changeNote','Customer consent recorded'),p_request);
+ IF saved IS NULL THEN RETURN NULL; END IF;
+ saved:=public.studio_garment_update(p_actor,p_org,p_order,p_garment,
+   jsonb_build_object('version',p_version,'stage','confirmed','measurementVersionId',saved->>'versionId'),p_request);
+ IF saved IS NULL THEN RAISE insufficient_privilege; END IF;
+ RETURN public.commerce_end_command(p_actor,scope,p_key,saved);
+END $$;
+REVOKE ALL ON FUNCTION public.market_measurement_record(uuid,uuid,uuid,uuid,uuid,integer,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.market_measurement_record(uuid,uuid,uuid,uuid,uuid,integer,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0052_marketplace_measurement_consent.sql
+
+-- >>> BEGIN MIGRATION: 0053_tailor_public_content.sql
+ALTER TABLE public.tailor_portfolios
+ ADD COLUMN marketplace_review_status text CHECK(marketplace_review_status IN ('submitted','approved','rejected','withdrawn')),
+ ADD COLUMN rights_attested_at timestamptz,
+ ADD COLUMN moderated_at timestamptz,
+ ADD COLUMN moderation_note text;
+CREATE INDEX marketplace_tailor_portfolio ON public.tailor_portfolios(tailor_business_id,id)
+ WHERE marketplace_review_status='approved' AND is_active;
+CREATE INDEX marketplace_public_tailor_city ON public.tailor_businesses(lower(city),organization_id)
+ WHERE studio_settings->'publicListed'='true'::jsonb;
+
+CREATE TABLE public.tailoring_marketplace_reviews (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),order_id uuid NOT NULL UNIQUE REFERENCES public.tailoring_orders(id),
+ score integer NOT NULL CHECK(score BETWEEN 1 AND 5),comment text,
+ status text NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','published','rejected')),
+ created_at timestamptz NOT NULL DEFAULT now(),moderated_at timestamptz
+);
+ALTER TABLE public.tailoring_marketplace_reviews ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.tailoring_marketplace_reviews,public.tailor_portfolios FROM PUBLIC,anon,authenticated;
+CREATE INDEX tailoring_public_review ON public.tailoring_marketplace_reviews(id,order_id) WHERE status='published';
+
+CREATE FUNCTION public.market_tailor_portfolio(p_actor uuid,p_org uuid,p_id uuid,p jsonb,p_trace text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid; entry public.tailor_portfolios;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.designs');
+ IF b IS NULL THEN RAISE insufficient_privilege; END IF;
+ IF p->>'action'='withdraw' THEN
+   UPDATE public.tailor_portfolios SET is_active=false,marketplace_review_status='withdrawn'
+    WHERE id=p_id AND tailor_business_id=b AND marketplace_review_status IN ('submitted','approved','rejected') RETURNING * INTO entry;
+ ELSE
+   IF p_id IS NOT NULL OR p->>'action' IS DISTINCT FROM 'submit' OR (p->>'confirmRights')::boolean IS DISTINCT FROM true THEN
+     RAISE invalid_parameter_value; END IF;
+   INSERT INTO public.tailor_portfolios(tailor_business_id,garment_type_id,title,description,starting_price_minor,
+        turnaround_days,media_urls,is_active,marketplace_review_status,rights_attested_at)
+   VALUES(b,(p->>'garmentTypeId')::uuid,p->>'title',p->>'description',(p->>'startingPriceMinor')::bigint,
+     (p->>'turnaroundDays')::int,p->'images',false,'submitted',now()) RETURNING * INTO entry;
+ END IF;
+ IF entry.id IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'marketplace.portfolio.'||(p->>'action'),'tailor_portfolio',entry.id,p_trace);
+ RETURN jsonb_build_object('id',entry.id,'status',entry.marketplace_review_status);
+END $$;
+
+CREATE FUNCTION public.market_review_tailor_order(p_actor uuid,p_order uuid,p_key uuid,p jsonb,p_trace text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved uuid; cached jsonb; scope text:='marketplace.tailor.review';
+BEGIN
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('orderId',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ PERFORM 1 FROM public.tailoring_orders o JOIN public.tailoring_requests r ON r.converted_tailoring_order_id=o.id
+   WHERE o.id=p_order AND r.customer_id=p_actor AND r.marketplace_version IS NOT NULL AND o.status='delivered' FOR SHARE OF o;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ INSERT INTO public.tailoring_marketplace_reviews(order_id,score,comment)
+ VALUES(p_order,(p->>'score')::int,p->>'comment') RETURNING id INTO saved;
+ PERFORM public.identity_audit(p_actor,'marketplace.tailor.review.submitted','tailoring_review',saved,p_trace);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved,'status','pending'));
+END $$;
+
+CREATE FUNCTION public.market_moderate_tailor_content(p_actor uuid,p_id uuid,p_kind text,p_status text,p_reason text,p_trace text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved uuid;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'marketplace.manage') THEN RAISE insufficient_privilege; END IF;
+ IF p_status NOT IN ('approved','rejected') THEN RAISE invalid_parameter_value; END IF;
+ IF p_kind='portfolio' THEN
+   UPDATE public.tailor_portfolios SET marketplace_review_status=p_status,is_active=p_status='approved',
+     moderated_at=now(),moderation_note=p_reason
+     WHERE id=p_id AND rights_attested_at IS NOT NULL AND marketplace_review_status IN ('submitted','approved') RETURNING id INTO saved;
+ ELSIF p_kind='review' THEN
+   UPDATE public.tailoring_marketplace_reviews SET status=CASE WHEN p_status='approved' THEN 'published' ELSE 'rejected' END,moderated_at=now()
+     WHERE id=p_id AND status IN ('pending','published') RETURNING id INTO saved;
+ ELSE RAISE invalid_parameter_value; END IF;
+ IF saved IS NULL THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'marketplace.tailor.'||p_kind||'.'||p_status,'tailoring_content',saved,p_trace,jsonb_build_object('reason',p_reason));
+ RETURN jsonb_build_object('id',saved,'status',p_status);
+END $$;
+
+CREATE VIEW public.market_published_tailor_reviews AS
+ SELECT r.id,t.organization_id AS tailor_id,r.score,r.comment,r.created_at
+ FROM public.tailoring_marketplace_reviews r JOIN public.tailoring_orders o ON o.id=r.order_id
+ JOIN public.tailor_businesses t ON t.id=o.tailor_business_id JOIN public.market_tailors v ON v.id=t.organization_id
+ WHERE r.status='published';
+CREATE VIEW public.market_tailor_ratings AS
+ SELECT tailor_id,round(avg(score)::numeric,1) AS average,count(*)::int AS count
+ FROM public.market_published_tailor_reviews GROUP BY tailor_id;
+
+REVOKE ALL ON public.market_published_tailor_reviews,public.market_tailor_ratings FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.market_tailor_portfolio(uuid,uuid,uuid,jsonb,text),
+ public.market_review_tailor_order(uuid,uuid,uuid,jsonb,text),public.market_moderate_tailor_content(uuid,uuid,text,text,text,text)
+ FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY marketplace_reviews_api ON public.tailoring_marketplace_reviews FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY marketplace_portfolio_api ON public.tailor_portfolios FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.tailoring_marketplace_reviews,public.tailor_portfolios,public.market_published_tailor_reviews,public.market_tailor_ratings TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.market_tailor_portfolio(uuid,uuid,uuid,jsonb,text),
+    public.market_review_tailor_order(uuid,uuid,uuid,jsonb,text),public.market_moderate_tailor_content(uuid,uuid,text,text,text,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0053_tailor_public_content.sql
+
+-- >>> BEGIN MIGRATION: 0054_marketplace_fabric_pickup.sql
+ALTER TABLE public.tailor_businesses ADD COLUMN marketplace_fabric_pickup boolean NOT NULL DEFAULT false;
+
+CREATE TABLE public.marketplace_fabric_pickups (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),order_id uuid NOT NULL UNIQUE REFERENCES public.tailoring_orders(id),
+ requested_start timestamptz NOT NULL,address_snapshot jsonb,
+ status text NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','scheduled','handed_over','received','cancelled')),
+ fabric jsonb NOT NULL,appointment_id uuid UNIQUE REFERENCES public.appointments(id),
+ material_id uuid UNIQUE REFERENCES public.studio_customer_materials(id),created_at timestamptz NOT NULL DEFAULT now(),
+ CHECK(status IN ('received','cancelled') OR address_snapshot IS NOT NULL),
+ CHECK((status='received')=(material_id IS NOT NULL))
+);
+CREATE TABLE public.marketplace_fabric_handoffs (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),pickup_id uuid NOT NULL REFERENCES public.marketplace_fabric_pickups(id),
+ actor_id uuid NOT NULL REFERENCES public.profiles(id),stage text NOT NULL,occurred_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(pickup_id,stage)
+);
+CREATE TRIGGER fabric_handoff_immutable BEFORE UPDATE OR DELETE ON public.marketplace_fabric_handoffs
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+ALTER TABLE public.marketplace_fabric_pickups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.marketplace_fabric_handoffs ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.marketplace_fabric_pickups,public.marketplace_fabric_handoffs FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.marketplace_fabric_setting(p_actor uuid,p_org uuid,p_enabled boolean,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE b uuid;
+BEGIN
+ b:=public.studio_business(p_actor,p_org,'studio.settings');
+ IF b IS NULL THEN RETURN NULL; END IF;
+ UPDATE public.tailor_businesses SET marketplace_fabric_pickup=p_enabled WHERE id=b;
+ PERFORM public.identity_audit(p_actor,'marketplace.fabric_pickup.settings','tailor_business',b,p_request);
+ RETURN jsonb_build_object('id',b,'enabled',p_enabled);
+END $$;
+
+CREATE FUNCTION public.marketplace_fabric_command(p_actor uuid,p_org uuid,p_order uuid,p_key uuid,p jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE order_row public.tailoring_orders; req public.tailoring_requests; trip public.marketplace_fabric_pickups;
+ target record; b uuid; verb text:=p->>'action'; next_stage text; reference jsonb; cached jsonb;
+ scope text:='marketplace.fabric_pickup:'||COALESCE(p_org::text,'customer');
+BEGIN
+ IF verb NOT IN ('request','handover','cancel','schedule','receive') THEN RAISE invalid_parameter_value; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('orderId',p_order));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT r.* INTO req FROM public.tailoring_requests r WHERE converted_tailoring_order_id=p_order AND marketplace_version IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF verb IN ('schedule','receive') THEN
+   b:=public.studio_business(p_actor,p_org,CASE WHEN verb='schedule' THEN 'studio.calendar' ELSE 'studio.inventory' END);
+   IF b IS NULL OR b<>req.tailor_business_id THEN RETURN NULL; END IF;
+ ELSE
+   IF p_actor IS DISTINCT FROM req.customer_id THEN RETURN NULL; END IF;
+ END IF;
+ -- Calendar operations take this lock first to preserve the Studio calendar's concurrency rule.
+ IF verb='schedule' THEN PERFORM 1 FROM public.tailor_businesses WHERE id=b FOR UPDATE; END IF;
+ SELECT * INTO order_row FROM public.tailoring_orders WHERE id=p_order FOR UPDATE;
+ IF order_row.status IN ('cancelled','delivered') AND verb NOT IN ('cancel','receive') THEN
+   RAISE EXCEPTION 'This tailoring order is closed to new fabric pickup changes.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO trip FROM public.marketplace_fabric_pickups WHERE order_id=p_order FOR UPDATE;
+ IF verb='request' AND trip.id IS NULL THEN
+   IF NOT COALESCE((SELECT marketplace_fabric_pickup FROM public.tailor_businesses WHERE id=req.tailor_business_id),false)
+     OR (p->>'requestedStart')::timestamptz<=clock_timestamp() THEN
+     RAISE EXCEPTION 'Choose a future time with a studio that offers fabric pickup.' USING ERRCODE='TP409'; END IF;
+   SELECT line1,line2,locality,city,state,pin_code AS pin,recipient_name AS recipient,phone_e164 AS phone INTO target
+     FROM public.addresses WHERE id=(p->>'addressId')::uuid AND user_id=p_actor AND deleted_at IS NULL AND country_code='IN';
+   IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current pickup address.' USING ERRCODE='TP404'; END IF;
+   -- The store-managed service is restricted to the studio's home PIN until a coverage agreement is configured.
+   IF target.pin IS DISTINCT FROM (SELECT pin_code FROM public.tailor_businesses WHERE id=req.tailor_business_id) THEN
+     RAISE EXCEPTION 'Fabric pickup is unavailable for this PIN.' USING ERRCODE='TP413'; END IF;
+   INSERT INTO public.marketplace_fabric_pickups(order_id,requested_start,address_snapshot,fabric)
+     VALUES(p_order,(p->>'requestedStart')::timestamptz,to_jsonb(target),p-'action'-'requestedStart'-'addressId') RETURNING * INTO trip;
+   next_stage:='requested';
+ ELSIF verb='schedule' AND trip.status='requested' THEN
+   IF (p->>'startsAt')::timestamptz<=clock_timestamp() THEN RAISE invalid_parameter_value; END IF;
+   reference:=public.studio_save_operation(p_actor,p_org,'appointment',p_key,
+     jsonb_build_object('customerId',order_row.tailor_customer_id,'orderId',p_order,'type','delivery',
+       'startsAt',p->>'startsAt','minutes',p->'minutes','notes','Customer fabric pickup'),p_request);
+   IF reference->>'id' IS NULL THEN RAISE EXCEPTION 'The Studio calendar did not reserve the pickup.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.marketplace_fabric_pickups SET status='scheduled',appointment_id=(reference->>'id')::uuid WHERE id=trip.id;
+   next_stage:='scheduled';
+ ELSIF verb='handover' AND trip.status='scheduled' THEN
+   IF NOT EXISTS(SELECT 1 FROM public.appointments a WHERE a.id=trip.appointment_id AND a.status='scheduled' AND
+      clock_timestamp()>=a.scheduled_at-interval '30 minutes' AND clock_timestamp()<=a.scheduled_at+interval '24 hours') THEN
+     RAISE EXCEPTION 'Hand over the fabric during the scheduled pickup.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.marketplace_fabric_pickups SET status='handed_over' WHERE id=trip.id;
+   next_stage:='handed_over';
+ ELSIF verb='receive' AND trip.status='handed_over' THEN
+   reference:=public.studio_custody(p_actor,p_org,p_order,p_key,
+     trip.fabric||jsonb_build_object('operation','receive','condition',p->>'condition','quantity',COALESCE(p->>'quantity',trip.fabric->>'quantity'),'reason','Verified customer fabric pickup'),p_request);
+   IF reference->>'id' IS NULL THEN RAISE EXCEPTION 'The Studio did not record the fabric receipt.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.marketplace_fabric_pickups SET status='received',material_id=(reference->>'id')::uuid,address_snapshot=NULL WHERE id=trip.id;
+   next_stage:='received';
+ ELSIF verb='cancel' AND trip.status='requested' THEN
+   UPDATE public.marketplace_fabric_pickups SET status='cancelled',address_snapshot=NULL WHERE id=trip.id;
+   next_stage:='cancelled';
+ ELSE
+   RAISE EXCEPTION 'This fabric pickup action is unavailable.' USING ERRCODE='TP409';
+ END IF;
+ INSERT INTO public.marketplace_fabric_handoffs(pickup_id,actor_id,stage) VALUES(trip.id,p_actor,next_stage);
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ SELECT CASE WHEN verb IN ('schedule','receive') THEN req.customer_id ELSE o.owner_user_id END,
+   'order','Fabric pickup updated','Open the linked booking to see the new status.',
+   CASE WHEN verb IN ('schedule','receive') THEN '/tailoring/bookings/'||p_order ELSE '/studio/marketplace' END,
+   jsonb_build_object('pickupId',trip.id)
+ FROM public.tailor_businesses t JOIN public.organizations o ON o.id=t.organization_id WHERE t.id=req.tailor_business_id;
+ PERFORM public.identity_audit(p_actor,'marketplace.fabric_pickup.'||next_stage,'fabric_pickup',trip.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',trip.id,'status',next_stage));
+END $$;
+
+REVOKE ALL ON FUNCTION public.marketplace_fabric_command(uuid,uuid,uuid,uuid,jsonb,text),
+ public.marketplace_fabric_setting(uuid,uuid,boolean,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY marketplace_fabric_api ON public.marketplace_fabric_pickups FOR SELECT TO tailorpath_api USING (true);
+  CREATE POLICY marketplace_fabric_events_api ON public.marketplace_fabric_handoffs FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.marketplace_fabric_pickups,public.marketplace_fabric_handoffs TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.marketplace_fabric_command(uuid,uuid,uuid,uuid,jsonb,text),
+   public.marketplace_fabric_setting(uuid,uuid,boolean,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.marketplace_customer_material_required() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.item_status='cutting' AND OLD.item_status IS DISTINCT FROM 'cutting' AND NEW.fabric_details='customer'
+   AND EXISTS(SELECT 1 FROM public.tailoring_requests r WHERE r.converted_tailoring_order_id=NEW.tailoring_order_id
+     AND r.marketplace_version IS NOT NULL)
+   AND NOT EXISTS(SELECT 1 FROM public.studio_custody_allocations a JOIN public.studio_customer_materials m ON m.id=a.material_id
+     WHERE a.garment_id=NEW.id AND m.order_id=NEW.tailoring_order_id)
+ THEN RAISE EXCEPTION 'Receive and allocate the customer’s fabric before cutting.' USING ERRCODE='TP409'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER marketplace_confirm_fabric_before_cutting BEFORE UPDATE OF item_status ON public.tailoring_order_items
+ FOR EACH ROW EXECUTE FUNCTION public.marketplace_customer_material_required();
+REVOKE ALL ON FUNCTION public.marketplace_customer_material_required() FROM PUBLIC,anon,authenticated;
+-- <<< END MIGRATION: 0054_marketplace_fabric_pickup.sql
+
+-- >>> BEGIN MIGRATION: 0055_video_media_lifecycle.sql
+-- Existing video metadata stays intact. Legacy public URLs require re-ingestion before secure playback.
+ALTER TABLE public.videos ADD COLUMN organization_id uuid REFERENCES public.organizations(id) ON DELETE RESTRICT,
+ ADD COLUMN description text NOT NULL DEFAULT '', ADD COLUMN hashtags text[] NOT NULL DEFAULT '{}',
+ ADD COLUMN audience text NOT NULL DEFAULT 'public' CHECK(audience IN ('public','followers','private')),
+ ADD COLUMN rights_confirmed_at timestamptz,ADD COLUMN version integer NOT NULL DEFAULT 1,
+ ADD COLUMN comments_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE public.videos DROP CONSTRAINT videos_processing_status_check,DROP CONSTRAINT videos_moderation_status_check,
+ DROP CONSTRAINT videos_language_check,DROP CONSTRAINT videos_category_check;
+ALTER TABLE public.videos ADD CHECK(processing_status IN ('uploading','processing','ready','failed','awaiting_upload','uploaded','cancelled','quarantined','deleted')),
+ ADD CHECK(moderation_status IN ('pending','published','flagged','removed','draft','submitted','under_review','changes_requested','rejected','scheduled','unpublished','restricted','archived')),
+ ADD CHECK(language IN ('en','kn','te','hi','ta','ml','mr','bn')),
+ ADD CHECK(category IN ('stitching_tutorial','cutting_tutorial','fashion_design','sewing_technique','machine_maintenance','vendor_showcase',
+   'product_demo','embroidery','business_tips','cad_tutorial','boutique_portfolio','training'));
+ALTER TABLE public.videos ALTER COLUMN processing_status SET DEFAULT 'awaiting_upload', ALTER COLUMN moderation_status SET DEFAULT 'draft';
+ALTER TABLE public.video_media ADD COLUMN managed_provider text CHECK(managed_provider='cloudflare'),
+ ADD COLUMN input_width int CHECK(input_width>0), ADD COLUMN input_height int CHECK(input_height>0),
+ ADD COLUMN input_bytes bigint CHECK(input_bytes>0), ADD COLUMN provider_deleted_at timestamptz;
+CREATE UNIQUE INDEX video_media_managed_provider_uid ON public.video_media(provider_asset_id) WHERE managed_provider IS NOT NULL;
+CREATE INDEX video_creator_items ON public.videos(creator_id,created_at DESC,id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX video_published_items ON public.videos(published_at DESC,id DESC)
+ WHERE moderation_status='published' AND processing_status='ready' AND deleted_at IS NULL;
+CREATE INDEX video_published_category ON public.videos(category,published_at DESC,id DESC)
+ WHERE moderation_status='published' AND processing_status='ready' AND deleted_at IS NULL;
+
+CREATE TABLE public.video_upload_sessions (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(), video_id uuid NOT NULL REFERENCES public.videos(id),
+ creator_user_id uuid NOT NULL REFERENCES public.profiles(id), idempotency_key uuid NOT NULL,
+ declared_bytes bigint NOT NULL CHECK(declared_bytes BETWEEN 1 AND 262144000), mime text NOT NULL CHECK(mime IN ('video/mp4','video/quicktime','video/webm')),
+ content_fingerprint text NOT NULL CHECK(content_fingerprint ~ '^[a-f0-9]{64}$'),
+ max_seconds int NOT NULL CHECK(max_seconds BETWEEN 15 AND 600),expires_at timestamptz NOT NULL,
+ status text NOT NULL DEFAULT 'provisioning' CHECK(status IN ('provisioning','issued','processing','ready','failed','expired','cancelled')),
+ provider_uid text UNIQUE,upload_url text,created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(creator_user_id,idempotency_key)
+);
+CREATE UNIQUE INDEX video_upload_one_active ON public.video_upload_sessions(video_id)
+ WHERE status IN ('provisioning','issued','processing');
+CREATE INDEX video_upload_owner_quota ON public.video_upload_sessions(creator_user_id,created_at);
+CREATE TABLE public.video_state_history (
+ id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,video_id uuid NOT NULL REFERENCES public.videos(id),
+ actor_id uuid REFERENCES public.profiles(id),domain text NOT NULL CHECK(domain IN ('media','publication')),
+ previous_status text,next_status text NOT NULL, reason text,created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX video_history_lookup ON public.video_state_history(video_id,id DESC);
+CREATE TRIGGER video_history_immutable BEFORE UPDATE OR DELETE ON public.video_state_history
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE TABLE public.video_provider_events (
+ payload_sha256 text PRIMARY KEY CHECK(payload_sha256 ~ '^[a-f0-9]{64}$'),provider_uid text NOT NULL,
+ received_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE public.video_creator_preferences (
+ user_id uuid PRIMARY KEY REFERENCES public.profiles(id) ON DELETE CASCADE,preferred_languages text[] NOT NULL DEFAULT '{}',
+ interests text[] NOT NULL DEFAULT '{}',personalization_enabled boolean NOT NULL DEFAULT true,
+ followers_visible boolean NOT NULL DEFAULT true,follow_notifications boolean NOT NULL DEFAULT true
+);
+CREATE TABLE public.video_user_blocks (
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ blocked_user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(user_id,blocked_user_id),CHECK(user_id<>blocked_user_id)
+);
+CREATE TABLE public.video_creator_mutes (
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ creator_id uuid NOT NULL REFERENCES public.creator_profiles(id) ON DELETE CASCADE,PRIMARY KEY(user_id,creator_id)
+);
+CREATE TABLE public.video_hidden (
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,video_id uuid NOT NULL REFERENCES public.videos(id) ON DELETE CASCADE,
+ PRIMARY KEY(user_id,video_id)
+);
+CREATE INDEX video_follow_by_follower ON public.creator_follows(follower_user_id,creator_id);
+CREATE TABLE public.video_publishing_policy (
+ publisher_type text PRIMARY KEY,enabled boolean NOT NULL
+);
+INSERT INTO public.video_publishing_policy VALUES
+ ('creator',true),('trainer',true),('technician',false),('admin',true),
+ ('vendor',false),('tailor_business',false),('boutique',false),('training_institute',false),('local_store',false),('creator_studio',false);
+
+-- Public discovery and playback share the same visibility predicate. Signed-in owners and moderators use a separate preview check.
+CREATE FUNCTION public.video_pair_blocked(a uuid,b uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT a IS NOT NULL AND b IS NOT NULL AND EXISTS(SELECT 1 FROM public.video_user_blocks
+   WHERE (user_id=a AND blocked_user_id=b) OR (user_id=b AND blocked_user_id=a))
+$$;
+CREATE FUNCTION public.video_can_publish(p_actor uuid,p_org uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.profiles p WHERE p.id=p_actor AND p.account_status='active')
+ AND CASE WHEN p_org IS NULL THEN EXISTS(
+   SELECT 1 FROM public.user_roles u JOIN public.roles r ON r.id=u.role_id
+   JOIN public.video_publishing_policy policy ON policy.publisher_type=CASE WHEN r.code='super_admin' THEN 'admin' ELSE r.code END AND policy.enabled
+   WHERE u.user_id=p_actor AND u.organization_id IS NULL AND u.is_active AND u.grant_status='approved'
+ ) ELSE EXISTS(
+   SELECT 1 FROM public.organizations o JOIN public.video_publishing_policy policy ON policy.publisher_type=o.org_type AND policy.enabled
+   WHERE o.id=p_org AND o.is_active AND o.verification_status='approved' AND public.identity_org_permission(p_actor,p_org,'organization.manage')
+ ) END
+$$;
+CREATE FUNCTION public.video_visible(p_video uuid,p_viewer uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.videos v
+  JOIN public.creator_profiles c ON c.id=v.creator_id AND c.is_active AND c.verification_status='approved'
+  JOIN public.profiles p ON p.id=c.user_id AND p.account_status='active'
+  JOIN public.video_media m ON m.video_id=v.id AND m.managed_provider='cloudflare' AND m.provider_deleted_at IS NULL
+  WHERE v.id=p_video AND v.moderation_status='published' AND v.processing_status='ready' AND v.deleted_at IS NULL AND v.published_at<=now()
+   AND public.video_can_publish(c.user_id,v.organization_id) AND NOT public.video_pair_blocked(p_viewer,c.user_id)
+   AND (v.audience='public' OR (v.audience='followers' AND (c.user_id=p_viewer OR EXISTS(
+       SELECT 1 FROM public.creator_follows f WHERE f.creator_id=c.id AND f.follower_user_id=p_viewer)))))
+$$;
+
+CREATE FUNCTION public.video_creator_save(p_actor uuid,p_org uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c public.creator_profiles;
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ INSERT INTO public.creator_profiles(user_id,handle,display_name,bio,specialties,verification_status)
+ VALUES(p_actor,p->>'handle',p->>'displayName',p->>'bio',ARRAY(SELECT jsonb_array_elements_text(p->'specialties')),'approved')
+ ON CONFLICT(user_id) DO UPDATE SET handle=EXCLUDED.handle,display_name=EXCLUDED.display_name,bio=EXCLUDED.bio,specialties=EXCLUDED.specialties
+ WHERE creator_profiles.is_active AND creator_profiles.verification_status NOT IN ('suspended','reverification_required')
+ RETURNING * INTO c;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ IF c.verification_status<>'approved' THEN UPDATE public.creator_profiles SET verification_status='approved' WHERE id=c.id; END IF;
+ PERFORM public.identity_audit(p_actor,'video.creator.saved','creator_profile',c.id,p_request);
+ RETURN jsonb_build_object('id',c.id,'handle',c.handle);
+END $$;
+
+CREATE FUNCTION public.video_edit_draft(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p jsonb,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c uuid; v public.videos; cached jsonb; scope text:='video.draft:'||COALESCE(p_org::text,'personal');
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ SELECT id INTO c FROM public.creator_profiles WHERE user_id=p_actor AND is_active AND verification_status='approved';
+ IF NOT FOUND THEN RAISE EXCEPTION 'Create your public creator profile first.' USING ERRCODE='TP409'; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('id',p_id));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ IF p_id IS NULL THEN
+   INSERT INTO public.videos(creator_id,organization_id,title,caption,description,category,language,hashtags,audience,
+      rights_confirmed_at,comments_enabled)
+   VALUES(c,p_org,p->>'title',p->>'caption',p->>'description',p->>'category',p->>'language',
+       ARRAY(SELECT jsonb_array_elements_text(p->'hashtags')),p->>'audience',
+       CASE WHEN (p->>'confirmRights')::boolean THEN now() END,(p->>'commentsEnabled')::boolean) RETURNING * INTO v;
+   INSERT INTO public.video_state_history(video_id,actor_id,domain,next_status) VALUES(v.id,p_actor,'publication','draft');
+ ELSE
+   SELECT * INTO v FROM public.videos WHERE id=p_id AND creator_id=c AND organization_id IS NOT DISTINCT FROM p_org AND deleted_at IS NULL FOR UPDATE;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   IF v.version IS DISTINCT FROM (p->>'version')::int OR v.moderation_status NOT IN ('draft','changes_requested','unpublished','rejected') THEN
+     RAISE EXCEPTION 'Refresh the editable draft before saving.' USING ERRCODE='TP409'; END IF;
+   UPDATE public.videos SET version=version+1,title=p->>'title',caption=p->>'caption',description=p->>'description',
+      category=p->>'category',language=p->>'language',hashtags=ARRAY(SELECT jsonb_array_elements_text(p->'hashtags')),
+      audience=p->>'audience',comments_enabled=(p->>'commentsEnabled')::boolean,
+      rights_confirmed_at=CASE WHEN (p->>'confirmRights')::boolean THEN COALESCE(rights_confirmed_at,now()) END
+    WHERE id=p_id RETURNING * INTO v;
+ END IF;
+ PERFORM public.identity_audit(p_actor,'video.draft.saved','video',v.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',v.id,'version',v.version));
+END $$;
+
+CREATE FUNCTION public.video_begin_upload(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p_bytes bigint,p_mime text,p_fingerprint text,p_max int) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v public.videos; upload public.video_upload_sessions;
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ PERFORM 1 FROM public.profiles WHERE id=p_actor AND account_status='active' FOR UPDATE;
+ SELECT d.* INTO v FROM public.videos d JOIN public.creator_profiles c ON c.id=d.creator_id
+ WHERE d.id=p_id AND c.user_id=p_actor AND c.is_active AND c.verification_status='approved'
+  AND d.organization_id IS NOT DISTINCT FROM p_org AND d.deleted_at IS NULL FOR UPDATE OF d;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF v.moderation_status NOT IN ('draft','changes_requested','unpublished','rejected') THEN
+   RAISE EXCEPTION 'This video is not editable.' USING ERRCODE='TP409'; END IF;
+ SELECT * INTO upload FROM public.video_upload_sessions WHERE creator_user_id=p_actor AND idempotency_key=p_key;
+ IF FOUND THEN
+   IF (upload.video_id,upload.declared_bytes,upload.mime,upload.content_fingerprint) IS DISTINCT FROM (p_id,p_bytes,p_mime,p_fingerprint) THEN
+     RAISE EXCEPTION 'The upload key belongs to a different video or file.' USING ERRCODE='TP410'; END IF;
+   IF upload.expires_at<=clock_timestamp() OR upload.status IN ('failed','expired','cancelled') THEN
+     RAISE EXCEPTION 'Start a new upload session for this file.' USING ERRCODE='TP409'; END IF;
+   RETURN jsonb_build_object('id',upload.id,'status',upload.status,'url',CASE WHEN upload.status='issued' THEN upload.upload_url END,
+      'expiresAt',upload.expires_at,'provision',false);
+ END IF;
+ IF v.processing_status IN ('ready','processing','uploaded') THEN
+   RAISE EXCEPTION 'Create a new draft to replace previously processed media.' USING ERRCODE='TP409'; END IF;
+ IF EXISTS(SELECT 1 FROM public.video_upload_sessions WHERE video_id=p_id AND status IN ('issued','provisioning','processing')) THEN
+   RAISE EXCEPTION 'Resume the existing upload or cancel it before replacing the file.' USING ERRCODE='TP409'; END IF;
+ IF (SELECT count(*) FROM public.video_upload_sessions WHERE creator_user_id=p_actor AND created_at>=now()-interval '1 day')>=12
+   OR (SELECT count(*) FROM public.video_upload_sessions WHERE creator_user_id=p_actor AND status IN ('issued','provisioning','processing')
+      AND expires_at>now())>=3 THEN RAISE EXCEPTION 'Your video upload limit has been reached.' USING ERRCODE='TP409'; END IF;
+ INSERT INTO public.video_upload_sessions(video_id,creator_user_id,idempotency_key,declared_bytes,mime,content_fingerprint,max_seconds,expires_at)
+ VALUES(p_id,p_actor,p_key,p_bytes,p_mime,p_fingerprint,p_max,now()+interval '1 hour') RETURNING * INTO upload;
+ UPDATE public.videos SET processing_status='uploading' WHERE id=v.id;
+ INSERT INTO public.video_state_history(video_id,actor_id,domain,previous_status,next_status)
+ VALUES(v.id,p_actor,'media',v.processing_status,'uploading');
+ INSERT INTO public.background_jobs(job_type,payload,run_after)
+ VALUES('video.expire_upload',jsonb_build_object('uploadId',upload.id),upload.expires_at);
+ RETURN jsonb_build_object('id',upload.id,'status',upload.status,'expiresAt',upload.expires_at,'provision',true);
+END $$;
+
+CREATE FUNCTION public.video_finish_provision(p_actor uuid,p_id uuid,p_uid text,p_url text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE upload public.video_upload_sessions;
+BEGIN
+ UPDATE public.video_upload_sessions SET provider_uid=p_uid,upload_url=p_url,status='issued',updated_at=now()
+ WHERE id=p_id AND creator_user_id=p_actor AND status='provisioning' AND expires_at>clock_timestamp() RETURNING * INTO upload;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ INSERT INTO public.background_jobs(job_type,payload,run_after,max_attempts)
+ VALUES('video.reconcile',jsonb_build_object('uid',p_uid),now()+interval '3 minutes',10),
+   ('video.expire_upload',jsonb_build_object('uploadId',upload.id),upload.expires_at+interval '24 hours',8);
+ RETURN jsonb_build_object('id',upload.id,'status',upload.status,'url',upload.upload_url,'expiresAt',upload.expires_at);
+END $$;
+
+CREATE FUNCTION public.video_upload_state(p_actor uuid,p_org uuid,p_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object('id',s.id,'status',CASE WHEN s.expires_at<=now() AND s.status IN ('provisioning','issued') THEN 'expired' ELSE s.status END,
+  'url',CASE WHEN s.status='issued' AND s.expires_at>now() THEN s.upload_url END,'expiresAt',s.expires_at,
+  'bytes',s.declared_bytes,'fingerprint',s.content_fingerprint)
+ FROM public.video_upload_sessions s JOIN public.videos v ON v.id=s.video_id AND v.deleted_at IS NULL
+ WHERE s.video_id=p_id AND s.creator_user_id=p_actor AND v.organization_id IS NOT DISTINCT FROM p_org
+ AND public.video_can_publish(p_actor,p_org) ORDER BY s.created_at DESC LIMIT 1
+$$;
+
+CREATE FUNCTION public.video_receive_event(p_hash text,p_uid text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ INSERT INTO public.video_provider_events(payload_sha256,provider_uid) VALUES(p_hash,p_uid) ON CONFLICT DO NOTHING;
+ IF NOT FOUND THEN RETURN false; END IF;
+ INSERT INTO public.background_jobs(job_type,payload) VALUES('video.reconcile',jsonb_build_object('uid',p_uid));
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.video_reconcile_media(p_uid text,p jsonb) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE s public.video_upload_sessions; v public.videos; next_state text; width int; height int; seconds numeric; size_bytes bigint;
+BEGIN
+ SELECT * INTO s FROM public.video_upload_sessions WHERE provider_uid=p_uid;
+ IF NOT FOUND THEN RETURN 'unlinked'; END IF;
+ SELECT * INTO v FROM public.videos WHERE id=s.video_id FOR UPDATE;
+ SELECT * INTO s FROM public.video_upload_sessions WHERE id=s.id FOR UPDATE;
+ IF s.status IN ('ready','cancelled','failed','expired') OR v.deleted_at IS NOT NULL OR v.moderation_status='removed' THEN RETURN 'terminal'; END IF;
+ IF p->>'state' IN ('pendingupload','queued','downloading','inprogress','processing') THEN
+  -- A pending upload can still be resumed. Transcoding states revoke the upload credential.
+  IF p->>'state' IN ('inprogress','processing','queued') AND s.status='issued' THEN
+   UPDATE public.video_upload_sessions SET status='processing',upload_url=NULL,updated_at=now() WHERE id=s.id;
+   UPDATE public.videos SET processing_status='processing' WHERE id=v.id;
+   INSERT INTO public.video_state_history(video_id,domain,previous_status,next_status)
+   VALUES(v.id,'media',v.processing_status,'processing');
+  END IF;
+  RETURN 'waiting';
+ END IF;
+ IF p->>'state'='missing' THEN
+  IF s.expires_at>now() THEN RETURN 'waiting'; END IF;
+  next_state:='failed';
+ ELSIF p->>'state'='error' THEN next_state:='failed';
+ ELSIF p->>'state'='ready' AND (p->>'ready')::boolean THEN
+  width:=(p->>'width')::int; height:=(p->>'height')::int; seconds:=(p->>'seconds')::numeric; size_bytes:=(p->>'bytes')::bigint;
+  next_state:=CASE WHEN (p->>'signedOnly')::boolean IS TRUE AND width BETWEEN 16 AND 8192 AND height BETWEEN 16 AND 8192
+    AND seconds>0 AND seconds<=s.max_seconds AND size_bytes=s.declared_bytes THEN 'ready' ELSE 'quarantined' END;
+ ELSE RETURN 'waiting';
+ END IF;
+ IF next_state='ready' THEN
+  INSERT INTO public.video_media(video_id,source_storage_path,provider_asset_id,managed_provider,input_width,input_height,input_bytes,aspect_ratio)
+   VALUES(v.id,'cloudflare:'||p_uid,p_uid,'cloudflare',width,height,size_bytes,LEAST(99.999,round(width::numeric/height,3)))
+   ON CONFLICT(video_id) DO UPDATE SET source_storage_path=EXCLUDED.source_storage_path,provider_asset_id=EXCLUDED.provider_asset_id,
+      managed_provider=EXCLUDED.managed_provider,input_width=EXCLUDED.input_width,input_height=EXCLUDED.input_height,
+      input_bytes=EXCLUDED.input_bytes,aspect_ratio=EXCLUDED.aspect_ratio,playback_hls_url=NULL,playback_mp4_url=NULL,
+      thumbnail_url=NULL,provider_deleted_at=NULL;
+ ELSE
+  INSERT INTO public.background_jobs(job_type,payload) VALUES('video.delete_media',jsonb_build_object('uid',p_uid));
+ END IF;
+ UPDATE public.video_upload_sessions SET status=CASE WHEN next_state='ready' THEN 'ready' ELSE 'failed' END,upload_url=NULL,updated_at=now() WHERE id=s.id;
+ UPDATE public.videos SET processing_status=next_state,duration_seconds=CASE WHEN next_state='ready' THEN ceil(seconds)::int END WHERE id=v.id;
+ INSERT INTO public.video_state_history(video_id,domain,previous_status,next_status)
+ VALUES(v.id,'media',v.processing_status,next_state);
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+ VALUES(s.creator_user_id,'system',CASE WHEN next_state='ready' THEN 'Video processed' ELSE 'Video processing needs attention' END,
+   'Open Creator Studio for details.','/creator/videos/'||v.id,jsonb_build_object('videoId',v.id));
+ RETURN next_state;
+END $$;
+
+CREATE FUNCTION public.video_expire_upload(p_id uuid) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE s public.video_upload_sessions;
+BEGIN
+ SELECT * INTO s FROM public.video_upload_sessions WHERE id=p_id;
+ IF NOT FOUND THEN RETURN; END IF;
+ PERFORM 1 FROM public.videos WHERE id=s.video_id FOR UPDATE;
+ SELECT * INTO s FROM public.video_upload_sessions WHERE id=p_id FOR UPDATE;
+ IF s.expires_at>clock_timestamp() OR s.status NOT IN ('issued','provisioning','processing')
+  OR (s.status='processing' AND s.expires_at+interval '24 hours'>clock_timestamp()) THEN RETURN; END IF;
+ UPDATE public.video_upload_sessions SET status='expired',upload_url=NULL,updated_at=now() WHERE id=s.id;
+ UPDATE public.videos SET processing_status='failed' WHERE id=s.video_id
+  AND processing_status IN ('uploading','processing') AND NOT EXISTS(SELECT 1 FROM public.video_upload_sessions WHERE video_id=s.video_id AND created_at>s.created_at);
+ IF FOUND THEN
+  INSERT INTO public.video_state_history(video_id,domain,previous_status,next_status,reason)
+   VALUES(s.video_id,'media',CASE WHEN s.status='processing' THEN 'processing' ELSE 'uploading' END,'failed',
+   CASE WHEN s.status='processing' THEN 'Provider processing timed out' ELSE 'Upload authorization expired' END);
+ END IF;
+ IF s.provider_uid IS NOT NULL THEN
+  INSERT INTO public.background_jobs(job_type,payload) VALUES('video.delete_media',jsonb_build_object('uid',s.provider_uid));
+ END IF;
+END $$;
+
+CREATE FUNCTION public.video_cancel_upload(p_actor uuid,p_org uuid,p_video uuid,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE s public.video_upload_sessions;
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ PERFORM 1 FROM public.videos v JOIN public.creator_profiles c ON c.id=v.creator_id
+ WHERE v.id=p_video AND c.user_id=p_actor AND v.organization_id IS NOT DISTINCT FROM p_org
+ AND v.moderation_status IN ('draft','changes_requested','unpublished','rejected') AND v.deleted_at IS NULL FOR UPDATE OF v;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO s FROM public.video_upload_sessions WHERE video_id=p_video AND creator_user_id=p_actor ORDER BY created_at DESC LIMIT 1 FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF s.status='cancelled' THEN RETURN jsonb_build_object('id',s.id,'status',s.status); END IF;
+ IF s.status NOT IN ('provisioning','issued','processing') THEN RAISE EXCEPTION 'This upload cannot be cancelled.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.video_upload_sessions SET status='cancelled',upload_url=NULL,updated_at=now() WHERE id=s.id;
+ UPDATE public.videos SET processing_status='cancelled' WHERE id=p_video;
+ INSERT INTO public.video_state_history(video_id,actor_id,domain,previous_status,next_status)
+ VALUES(p_video,p_actor,'media',s.status,'cancelled');
+ IF s.provider_uid IS NOT NULL THEN
+  INSERT INTO public.background_jobs(job_type,payload) VALUES('video.delete_media',jsonb_build_object('uid',s.provider_uid));
+ END IF;
+ PERFORM public.identity_audit(p_actor,'video.upload.cancelled','video',p_video,p_request);
+ RETURN jsonb_build_object('id',s.id,'status','cancelled');
+END $$;
+
+CREATE FUNCTION public.video_publication_command(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p_action text,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v public.videos; c public.creator_profiles; next_status text; scope text:='video.publication'; cached jsonb; asset record; moderator boolean;
+BEGIN
+ moderator:=p_action IN ('review','approve','reject','changes','restrict','remove');
+ IF moderator AND NOT public.identity_has_permission(p_actor,'content.moderate') THEN RAISE insufficient_privilege; END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'action',p_action,'reason',p_reason));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ SELECT * INTO v FROM public.videos WHERE id=p_id AND deleted_at IS NULL FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO c FROM public.creator_profiles WHERE id=v.creator_id;
+ IF NOT moderator AND (c.user_id<>p_actor OR v.organization_id IS DISTINCT FROM p_org) THEN RETURN NULL; END IF;
+ IF p_action='submit' AND (NOT public.video_can_publish(p_actor,p_org) OR c.verification_status<>'approved' OR NOT c.is_active)
+ THEN RAISE insufficient_privilege; END IF;
+ IF moderator AND p_action='approve' AND (c.user_id=p_actor OR NOT public.video_can_publish(c.user_id,v.organization_id)
+       OR c.verification_status<>'approved' OR NOT c.is_active) THEN RAISE insufficient_privilege; END IF;
+ next_status:=CASE
+   WHEN p_action='submit' AND v.moderation_status IN ('draft','changes_requested','rejected','unpublished')
+    AND v.processing_status='ready' AND v.rights_confirmed_at IS NOT NULL THEN 'submitted'
+   WHEN p_action='review' AND v.moderation_status='submitted' THEN 'under_review'
+   WHEN p_action='approve' AND v.moderation_status IN ('submitted','under_review') AND v.processing_status='ready'
+     AND v.rights_confirmed_at IS NOT NULL THEN 'published'
+   WHEN p_action='reject' AND v.moderation_status IN ('submitted','under_review') THEN 'rejected'
+   WHEN p_action='changes' AND v.moderation_status IN ('submitted','under_review') THEN 'changes_requested'
+   WHEN p_action='unpublish' AND v.moderation_status='published' THEN 'unpublished'
+   WHEN p_action='restrict' AND v.moderation_status='published' THEN 'restricted'
+   WHEN p_action IN ('remove','delete') AND v.moderation_status<>'removed' THEN 'removed' END;
+ IF next_status IS NULL OR (p_action IN ('reject','changes','restrict','remove') AND NULLIF(btrim(p_reason),'') IS NULL) THEN
+  RAISE EXCEPTION 'This publication transition is unavailable.' USING ERRCODE='TP409'; END IF;
+ UPDATE public.videos SET moderation_status=next_status,
+   published_at=CASE WHEN next_status='published' THEN now() ELSE published_at END,
+   deleted_at=CASE WHEN next_status='removed' THEN now() ELSE deleted_at END,
+   processing_status=CASE WHEN next_status='removed' THEN 'deleted' ELSE processing_status END,version=version+1 WHERE id=v.id;
+ IF next_status='removed' THEN
+   FOR asset IN SELECT provider_uid FROM public.video_upload_sessions WHERE video_id=v.id AND provider_uid IS NOT NULL LOOP
+    INSERT INTO public.background_jobs(job_type,payload) VALUES('video.delete_media',jsonb_build_object('uid',asset.provider_uid));
+   END LOOP;
+   UPDATE public.video_upload_sessions SET status='cancelled',upload_url=NULL,updated_at=now() WHERE video_id=v.id AND status IN ('provisioning','issued','processing');
+ END IF;
+ INSERT INTO public.video_state_history(video_id,actor_id,domain,previous_status,next_status,reason)
+ VALUES(v.id,p_actor,'publication',v.moderation_status,next_status,p_reason);
+ IF moderator THEN
+  INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+  VALUES(c.user_id,'system','Video review updated','Open Creator Studio to see the decision.','/creator/videos/'||v.id,jsonb_build_object('videoId',v.id));
+ END IF;
+ PERFORM public.identity_audit(p_actor,'video.publication.'||next_status,'video',v.id,p_request);
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',v.id,'status',next_status));
+END $$;
+
+CREATE FUNCTION public.video_mark_provider_deleted(p_uid text) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ UPDATE public.video_media SET provider_deleted_at=now() WHERE managed_provider='cloudflare' AND provider_asset_id=p_uid AND provider_deleted_at IS NULL
+$$;
+
+DO $migration$
+DECLARE tab text;
+BEGIN
+ FOREACH tab IN ARRAY ARRAY['video_upload_sessions','video_state_history','video_provider_events','video_creator_preferences',
+   'video_user_blocks','video_creator_mutes','video_hidden','video_publishing_policy'] LOOP
+  EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',tab);
+  EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC,anon,authenticated',tab);
+ END LOOP;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  FOREACH tab IN ARRAY ARRAY['video_state_history','video_creator_preferences','video_user_blocks','video_creator_mutes','video_hidden',
+      'video_publishing_policy','videos','video_media','creator_profiles','video_likes','video_saves','video_comments','creator_follows','tagged_products','content_reports'] LOOP
+   EXECUTE format('CREATE POLICY video_api_read ON public.%I FOR SELECT TO tailorpath_api USING (true)',tab);
+   EXECUTE format('GRANT SELECT ON public.%I TO tailorpath_api',tab);
+  END LOOP;
+ END IF;
+ -- Retire raw public delivery for legacy bucket objects. The secure feed only serves managed media.
+ IF to_regclass('storage.buckets') IS NOT NULL THEN
+   UPDATE storage.buckets SET public=false WHERE id IN ('published-videos','video-thumbnails');
+   IF to_regclass('storage.objects') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_policy
+    WHERE polrelid='storage.objects'::regclass AND polname='tp_public_buckets_read') THEN
+    EXECUTE 'ALTER POLICY tp_public_buckets_read ON storage.objects USING (bucket_id IN (''public-product-media'',''public-store-media'',''public-profile-media''))';
+   END IF;
+ END IF;
+END
+$migration$;
+
+REVOKE ALL ON public.creator_profiles,public.videos,public.video_media,public.video_likes,public.video_saves,public.video_comments,
+ public.creator_follows,public.tagged_products,public.content_reports FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.video_pair_blocked(uuid,uuid),public.video_can_publish(uuid,uuid),public.video_visible(uuid,uuid),
+ public.video_creator_save(uuid,uuid,jsonb,text),public.video_edit_draft(uuid,uuid,uuid,uuid,jsonb,text),
+ public.video_begin_upload(uuid,uuid,uuid,uuid,bigint,text,text,int),public.video_finish_provision(uuid,uuid,text,text),
+ public.video_upload_state(uuid,uuid,uuid),public.video_receive_event(text,text),public.video_reconcile_media(text,jsonb),
+ public.video_expire_upload(uuid),public.video_cancel_upload(uuid,uuid,uuid,text),public.video_mark_provider_deleted(text),
+ public.video_publication_command(uuid,uuid,uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.video_pair_blocked(uuid,uuid),public.video_can_publish(uuid,uuid),public.video_visible(uuid,uuid),
+    public.video_creator_save(uuid,uuid,jsonb,text),public.video_edit_draft(uuid,uuid,uuid,uuid,jsonb,text),
+    public.video_begin_upload(uuid,uuid,uuid,uuid,bigint,text,text,int),public.video_finish_provision(uuid,uuid,text,text),
+    public.video_upload_state(uuid,uuid,uuid),public.video_receive_event(text,text),public.video_cancel_upload(uuid,uuid,uuid,text),
+    public.video_publication_command(uuid,uuid,uuid,uuid,text,text,text) TO tailorpath_api;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.video_reconcile_media(text,jsonb),public.video_expire_upload(uuid),
+    public.video_mark_provider_deleted(text) TO tailorpath_worker;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.video_admin_media_jobs(p_actor uuid,p_cursor uuid,p_limit int)
+RETURNS TABLE(id uuid,type text,status text,attempts int,"maxAttempts" int,"runAfter" timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT j.id,j.job_type,j.status,j.attempts,j.max_attempts,j.run_after FROM public.background_jobs j
+ WHERE public.identity_has_permission(p_actor,'content.moderate') AND j.job_type LIKE 'video.%'
+  AND (p_cursor IS NULL OR j.id>p_cursor) ORDER BY j.id LIMIT least(p_limit,101)
+$$;
+REVOKE ALL ON FUNCTION public.video_admin_media_jobs(uuid,uuid,int) FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.video_needs_reconcile(p_uid text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS(SELECT 1 FROM public.video_upload_sessions WHERE provider_uid=p_uid AND status IN ('issued','processing'))
+$$;
+CREATE FUNCTION public.video_expiring_provider_uid(p_id uuid) RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT provider_uid FROM public.video_upload_sessions WHERE id=p_id AND expires_at<=now()
+  AND (status='issued' OR (status='processing' AND expires_at+interval '24 hours'<=now()))
+$$;
+REVOKE ALL ON FUNCTION public.video_needs_reconcile(text),public.video_expiring_provider_uid(uuid) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+  GRANT EXECUTE ON FUNCTION public.video_needs_reconcile(text),public.video_expiring_provider_uid(uuid) TO tailorpath_worker;
+ END IF;
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.video_admin_media_jobs(uuid,uuid,int) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0055_video_media_lifecycle.sql
+
+-- >>> BEGIN MIGRATION: 0056_video_community_and_discovery.sql
+ALTER TABLE public.videos ADD COLUMN search_document tsvector GENERATED ALWAYS AS
+ (to_tsvector('simple',coalesce(title,'')||' '||coalesce(caption,'')||' '||description)) STORED;
+CREATE INDEX video_search_document ON public.videos USING gin(search_document) WHERE deleted_at IS NULL AND moderation_status='published';
+CREATE INDEX video_search_hashtags ON public.videos USING gin(hashtags) WHERE deleted_at IS NULL AND moderation_status='published';
+ALTER TABLE public.video_comments ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now(),ADD COLUMN pinned boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX video_one_pinned_comment ON public.video_comments(video_id) WHERE pinned AND moderation_status='published';
+CREATE INDEX video_comment_cursor ON public.video_comments(video_id,parent_comment_id,created_at,id) WHERE moderation_status='published';
+CREATE INDEX video_report_owner_target ON public.content_reports(reporter_user_id,target_type,target_id,status);
+CREATE TABLE public.video_comment_likes (
+ comment_id uuid NOT NULL REFERENCES public.video_comments(id) ON DELETE CASCADE,
+ user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,PRIMARY KEY(comment_id,user_id)
+);
+ALTER TABLE public.video_comment_likes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.video_comment_likes FROM PUBLIC,anon,authenticated;
+
+UPDATE public.videos v SET like_count=(SELECT count(*) FROM public.video_likes k WHERE k.video_id=v.id),
+ save_count=(SELECT count(*) FROM public.video_saves s WHERE s.video_id=v.id),
+ comment_count=(SELECT count(*) FROM public.video_comments c WHERE c.video_id=v.id AND c.moderation_status='published');
+UPDATE public.creator_profiles c SET follower_count=(SELECT count(*) FROM public.creator_follows f WHERE f.creator_id=c.id);
+CREATE FUNCTION public.video_engagement_counts() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE delta int:=CASE WHEN TG_OP='DELETE' THEN -1 ELSE 1 END; resource uuid;
+BEGIN
+ IF TG_TABLE_NAME='creator_follows' THEN
+  resource:=COALESCE(NEW.creator_id,OLD.creator_id);
+  UPDATE public.creator_profiles SET follower_count=follower_count+delta WHERE id=resource;
+ ELSIF TG_TABLE_NAME='video_comments' THEN
+  resource:=COALESCE(NEW.video_id,OLD.video_id);
+  delta:=CASE WHEN TG_OP<>'DELETE' AND NEW.moderation_status='published' THEN 1 ELSE 0 END
+        -CASE WHEN TG_OP<>'INSERT' AND OLD.moderation_status='published' THEN 1 ELSE 0 END;
+  IF delta<>0 THEN UPDATE public.videos SET comment_count=comment_count+delta WHERE id=resource; END IF;
+ ELSE
+  resource:=COALESCE(NEW.video_id,OLD.video_id);
+  IF TG_TABLE_NAME='video_likes' THEN UPDATE public.videos SET like_count=like_count+delta WHERE id=resource;
+  ELSE UPDATE public.videos SET save_count=save_count+delta WHERE id=resource; END IF;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER count_video_likes AFTER INSERT OR DELETE ON public.video_likes FOR EACH ROW EXECUTE FUNCTION public.video_engagement_counts();
+CREATE TRIGGER count_video_saves AFTER INSERT OR DELETE ON public.video_saves FOR EACH ROW EXECUTE FUNCTION public.video_engagement_counts();
+CREATE TRIGGER count_video_follows AFTER INSERT OR DELETE ON public.creator_follows FOR EACH ROW EXECUTE FUNCTION public.video_engagement_counts();
+CREATE TRIGGER count_video_comments AFTER INSERT OR DELETE OR UPDATE OF moderation_status ON public.video_comments
+ FOR EACH ROW EXECUTE FUNCTION public.video_engagement_counts();
+
+CREATE FUNCTION public.video_viewer_action(p_actor uuid,p_video uuid,p_action text,p_enabled boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.video_visible(p_video,p_actor) THEN RETURN NULL; END IF;
+ CASE p_action
+ WHEN 'like' THEN
+   IF p_enabled THEN INSERT INTO public.video_likes(video_id,user_id) VALUES(p_video,p_actor) ON CONFLICT DO NOTHING;
+   ELSE DELETE FROM public.video_likes WHERE video_id=p_video AND user_id=p_actor; END IF;
+ WHEN 'save' THEN
+   IF p_enabled THEN INSERT INTO public.video_saves(video_id,user_id) VALUES(p_video,p_actor) ON CONFLICT DO NOTHING;
+   ELSE DELETE FROM public.video_saves WHERE video_id=p_video AND user_id=p_actor; END IF;
+ WHEN 'hide' THEN
+   IF p_enabled THEN INSERT INTO public.video_hidden(user_id,video_id) VALUES(p_actor,p_video) ON CONFLICT DO NOTHING;
+   ELSE DELETE FROM public.video_hidden WHERE video_id=p_video AND user_id=p_actor; END IF;
+ ELSE RAISE invalid_parameter_value;
+ END CASE;
+ RETURN (SELECT jsonb_build_object('id',id,'likes',like_count,'saves',save_count,'enabled',p_enabled) FROM public.videos WHERE id=p_video);
+END $$;
+
+CREATE FUNCTION public.video_creator_relationship(p_actor uuid,p_creator uuid,p_action text,p_enabled boolean,p_request text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE c public.creator_profiles;
+BEGIN
+ SELECT * INTO c FROM public.creator_profiles WHERE id=p_creator;
+ IF NOT FOUND OR c.user_id=p_actor THEN RETURN NULL; END IF;
+ -- Serialize both directions so a follow cannot be committed concurrently with a block.
+ PERFORM 1 FROM public.profiles WHERE id IN (p_actor,c.user_id) ORDER BY id FOR UPDATE;
+ IF p_action='block' THEN
+  IF p_enabled THEN
+   INSERT INTO public.video_user_blocks(user_id,blocked_user_id) VALUES(p_actor,c.user_id) ON CONFLICT DO NOTHING;
+   DELETE FROM public.creator_follows f USING public.creator_profiles target
+   WHERE target.id=f.creator_id AND ((f.follower_user_id=p_actor AND target.user_id=c.user_id)
+      OR (f.follower_user_id=c.user_id AND target.user_id=p_actor));
+  ELSE DELETE FROM public.video_user_blocks WHERE user_id=p_actor AND blocked_user_id=c.user_id; END IF;
+  PERFORM public.identity_audit(p_actor,CASE WHEN p_enabled THEN 'video.account.blocked' ELSE 'video.account.unblocked' END,'creator_profile',c.id,p_request);
+ ELSIF p_action='mute' THEN
+  IF p_enabled THEN INSERT INTO public.video_creator_mutes(user_id,creator_id) VALUES(p_actor,c.id) ON CONFLICT DO NOTHING;
+  ELSE DELETE FROM public.video_creator_mutes WHERE user_id=p_actor AND creator_id=c.id; END IF;
+ ELSIF p_action='follow' THEN
+  IF NOT c.is_active OR c.verification_status<>'approved' OR public.video_pair_blocked(p_actor,c.user_id)
+    OR NOT EXISTS(SELECT 1 FROM public.profiles p WHERE p.id=c.user_id AND p.account_status='active') THEN RETURN NULL; END IF;
+  IF p_enabled THEN
+   INSERT INTO public.creator_follows(creator_id,follower_user_id) VALUES(c.id,p_actor) ON CONFLICT DO NOTHING;
+   IF FOUND AND COALESCE((SELECT follow_notifications FROM public.video_creator_preferences WHERE user_id=c.user_id),true) THEN
+    INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+    VALUES(c.user_id,'system','New creator follower','Someone followed your TailorPath creator profile.',
+      '/creators/'||c.handle,jsonb_build_object('creatorId',c.id));
+   END IF;
+  ELSE DELETE FROM public.creator_follows WHERE creator_id=c.id AND follower_user_id=p_actor; END IF;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ RETURN (SELECT jsonb_build_object('id',id,'followers',follower_count,'enabled',p_enabled) FROM public.creator_profiles WHERE id=c.id);
+END $$;
+
+CREATE FUNCTION public.video_comment_command(p_actor uuid,p_video uuid,p_comment uuid,p_key uuid,p jsonb,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v public.videos; c public.video_comments; p_parent uuid:=(p->>'parentId')::uuid;
+ verb text:=p->>'action'; cached jsonb; scope text:='video.comment'; target_creator uuid; recipient uuid;
+BEGIN
+ IF verb='create' THEN
+   cached:=public.commerce_begin_command(p_actor,scope,p_key,p||jsonb_build_object('videoId',p_video));
+   IF cached IS NOT NULL THEN RETURN cached; END IF;
+ ELSE
+   SELECT * INTO c FROM public.video_comments WHERE id=p_comment;
+   IF NOT FOUND THEN RETURN NULL; END IF;
+   p_video:=c.video_id;
+ END IF;
+ SELECT * INTO v FROM public.videos WHERE id=p_video FOR UPDATE;
+ IF verb<>'create' THEN SELECT * INTO c FROM public.video_comments WHERE id=p_comment FOR UPDATE; END IF;
+ SELECT user_id INTO target_creator FROM public.creator_profiles WHERE id=v.creator_id;
+ IF NOT public.video_visible(p_video,p_actor) OR (c.user_id IS NOT NULL AND public.video_pair_blocked(p_actor,c.user_id)) THEN RETURN NULL; END IF;
+ IF verb='create' THEN
+   IF NOT v.comments_enabled THEN RAISE EXCEPTION 'Comments are closed on this video.' USING ERRCODE='TP409'; END IF;
+   IF p_parent IS NOT NULL THEN
+     SELECT user_id INTO recipient FROM public.video_comments WHERE id=p_parent AND video_id=p_video AND parent_comment_id IS NULL
+       AND moderation_status='published' AND NOT public.video_pair_blocked(p_actor,user_id);
+     IF NOT FOUND THEN RAISE EXCEPTION 'Choose a visible top-level comment.' USING ERRCODE='TP409'; END IF;
+   ELSE recipient:=target_creator; END IF;
+   INSERT INTO public.video_comments(video_id,user_id,parent_comment_id,body) VALUES(p_video,p_actor,p_parent,p->>'body') RETURNING * INTO c;
+   IF recipient<>p_actor THEN
+    INSERT INTO public.notifications(user_id,category,title,body,deep_link,payload)
+    VALUES(recipient,'system',CASE WHEN p_parent IS NULL THEN 'New video comment' ELSE 'Reply to a video comment' END,
+      'Open the video to view the discussion.','/videos/'||p_video,jsonb_build_object('videoId',p_video));
+   END IF;
+   RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',c.id));
+ ELSIF verb IN ('edit','delete') AND c.user_id=p_actor AND c.moderation_status='published' THEN
+   IF verb='edit' THEN UPDATE public.video_comments SET body=p->>'body',updated_at=now() WHERE id=c.id;
+   ELSE UPDATE public.video_comments SET moderation_status='hidden',body='Comment removed',pinned=false,updated_at=now() WHERE id=c.id; END IF;
+ ELSIF verb='pin' AND target_creator=p_actor AND c.moderation_status='published' AND c.parent_comment_id IS NULL THEN
+   UPDATE public.video_comments SET pinned=false WHERE video_id=p_video AND pinned;
+   UPDATE public.video_comments SET pinned=(p->>'enabled')::boolean WHERE id=c.id;
+ ELSIF verb='like' AND c.moderation_status='published' THEN
+   IF (p->>'enabled')::boolean THEN INSERT INTO public.video_comment_likes VALUES(c.id,p_actor) ON CONFLICT DO NOTHING;
+   ELSE DELETE FROM public.video_comment_likes WHERE comment_id=c.id AND user_id=p_actor; END IF;
+ ELSE RAISE insufficient_privilege;
+ END IF;
+ IF verb IN ('edit','delete','pin') THEN PERFORM public.identity_audit(p_actor,'video.comment.'||verb,'video_comment',c.id,p_trace); END IF;
+ RETURN jsonb_build_object('id',c.id);
+END $$;
+
+CREATE FUNCTION public.video_save_preferences(p_actor uuid,p jsonb) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.video_creator_preferences(user_id,preferred_languages,interests,personalization_enabled,followers_visible,follow_notifications)
+ VALUES(p_actor,ARRAY(SELECT jsonb_array_elements_text(p->'languages')),ARRAY(SELECT jsonb_array_elements_text(p->'interests')),
+     (p->>'personalization')::boolean,(p->>'followersVisible')::boolean,(p->>'followNotifications')::boolean)
+ ON CONFLICT(user_id) DO UPDATE SET preferred_languages=EXCLUDED.preferred_languages,interests=EXCLUDED.interests,
+   personalization_enabled=EXCLUDED.personalization_enabled,followers_visible=EXCLUDED.followers_visible,follow_notifications=EXCLUDED.follow_notifications
+ RETURNING jsonb_build_object('personalization',personalization_enabled)
+$$;
+
+REVOKE ALL ON FUNCTION public.video_engagement_counts(),public.video_viewer_action(uuid,uuid,text,boolean),
+ public.video_creator_relationship(uuid,uuid,text,boolean,text),public.video_comment_command(uuid,uuid,uuid,uuid,jsonb,text),
+ public.video_save_preferences(uuid,jsonb) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY video_comment_like_api ON public.video_comment_likes FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.video_comment_likes TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.video_viewer_action(uuid,uuid,text,boolean),public.video_creator_relationship(uuid,uuid,text,boolean,text),
+   public.video_comment_command(uuid,uuid,uuid,uuid,jsonb,text),public.video_save_preferences(uuid,jsonb) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0056_video_community_and_discovery.sql
+
+-- >>> BEGIN MIGRATION: 0057_video_insights_commerce_and_safety.sql
+CREATE TABLE public.video_watch_sessions (
+ id uuid PRIMARY KEY,user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+ video_id uuid NOT NULL REFERENCES public.videos(id),watched_seconds int NOT NULL DEFAULT 0 CHECK(watched_seconds>=0),
+ started_at timestamptz NOT NULL DEFAULT clock_timestamp(),updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX video_watch_insights ON public.video_watch_sessions(video_id,started_at);
+CREATE INDEX video_watch_actor_window ON public.video_watch_sessions(user_id,started_at);
+
+CREATE FUNCTION public.video_watch_progress(p_actor uuid,p_id uuid,p_session uuid,p_seconds int) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE counted int; duration int;
+BEGIN
+ IF NOT public.video_visible(p_id,p_actor) THEN RETURN NULL; END IF;
+ SELECT duration_seconds INTO duration FROM public.videos WHERE id=p_id;
+ IF p_seconds=0 THEN
+  PERFORM 1 FROM public.profiles WHERE id=p_actor FOR UPDATE;
+  IF (SELECT count(*) FROM public.video_watch_sessions WHERE user_id=p_actor AND started_at>now()-interval '1 hour')>=120
+   AND NOT EXISTS(SELECT 1 FROM public.video_watch_sessions WHERE id=p_session AND user_id=p_actor) THEN
+   RAISE EXCEPTION 'Viewing history limit reached.' USING ERRCODE='TP409';
+  END IF;
+  INSERT INTO public.video_watch_sessions(id,user_id,video_id) VALUES(p_session,p_actor,p_id) ON CONFLICT DO NOTHING;
+ END IF;
+ UPDATE public.video_watch_sessions
+  SET watched_seconds=greatest(watched_seconds,least(p_seconds,duration,
+       floor(extract(epoch FROM clock_timestamp()-started_at))::int)),updated_at=clock_timestamp()
+  WHERE id=p_session AND user_id=p_actor AND video_id=p_id AND started_at>now()-interval '30 minutes'
+  RETURNING watched_seconds INTO counted;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ RETURN jsonb_build_object('seconds',counted);
+END $$;
+
+CREATE FUNCTION public.video_change_tag(p_actor uuid,p_org uuid,p_video uuid,p_product uuid,p_enabled boolean,p_second int,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v public.videos;
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ SELECT d.* INTO v FROM public.videos d JOIN public.creator_profiles c ON c.id=d.creator_id
+ WHERE c.user_id=p_actor AND d.organization_id IS NOT DISTINCT FROM p_org AND d.id=p_video AND d.deleted_at IS NULL FOR UPDATE OF d;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF v.moderation_status NOT IN ('draft','changes_requested','unpublished','rejected')
+   OR (p_second IS NOT NULL AND (v.duration_seconds IS NULL OR p_second>=v.duration_seconds)) THEN
+  RAISE EXCEPTION 'Change product tags on an editable video with a valid timestamp.' USING ERRCODE='TP409';
+ END IF;
+ IF p_enabled THEN
+  IF NOT EXISTS(SELECT 1 FROM public.market_products WHERE id=p_product) THEN RETURN NULL; END IF;
+  IF (SELECT count(*) FROM public.tagged_products WHERE video_id=p_video)>=5
+    AND NOT EXISTS(SELECT 1 FROM public.tagged_products WHERE video_id=p_video AND product_id=p_product) THEN
+   RAISE EXCEPTION 'A video may tag up to five products.' USING ERRCODE='TP409';
+  END IF;
+  INSERT INTO public.tagged_products(video_id,product_id,timestamp_seconds) VALUES(p_video,p_product,p_second)
+   ON CONFLICT(video_id,product_id) DO UPDATE SET timestamp_seconds=excluded.timestamp_seconds;
+ ELSE DELETE FROM public.tagged_products WHERE video_id=p_video AND product_id=p_product; END IF;
+ PERFORM public.identity_audit(p_actor,'video.product_tag.changed','video',p_video,p_trace);
+ RETURN jsonb_build_object('id',p_product,'enabled',p_enabled);
+END $$;
+
+CREATE TABLE public.video_product_clicks (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),buyer_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+ video_id uuid NOT NULL REFERENCES public.videos(id),product_id uuid NOT NULL REFERENCES public.products(id),
+ clicked_at timestamptz NOT NULL DEFAULT now(),click_hour timestamptz NOT NULL DEFAULT date_trunc('hour',now()),
+ UNIQUE(buyer_id,video_id,product_id,click_hour)
+);
+CREATE INDEX video_click_attribution ON public.video_product_clicks(buyer_id,product_id,clicked_at DESC,id DESC);
+CREATE INDEX video_click_insights ON public.video_product_clicks(video_id,clicked_at);
+CREATE TABLE public.video_order_attribution (
+ order_item_id uuid PRIMARY KEY REFERENCES public.order_items(id) ON DELETE RESTRICT,
+ click_id uuid NOT NULL REFERENCES public.video_product_clicks(id),creator_id uuid NOT NULL REFERENCES public.creator_profiles(id),
+ video_id uuid NOT NULL REFERENCES public.videos(id),recorded_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX video_attribution_insights ON public.video_order_attribution(video_id,recorded_at);
+CREATE TRIGGER video_order_attribution_immutable BEFORE UPDATE OR DELETE ON public.video_order_attribution
+ FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE FUNCTION public.video_product_click(p_actor uuid,p_video uuid,p_product uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.video_visible(p_video,p_actor) OR NOT EXISTS(
+   SELECT 1 FROM public.tagged_products t JOIN public.market_products m ON m.id=t.product_id
+   WHERE t.video_id=p_video AND t.product_id=p_product) THEN RETURN NULL; END IF;
+ INSERT INTO public.video_product_clicks(buyer_id,video_id,product_id) VALUES(p_actor,p_video,p_product)
+ ON CONFLICT(buyer_id,video_id,product_id,click_hour) DO NOTHING;
+ RETURN jsonb_build_object('id',p_product);
+END $$;
+CREATE FUNCTION public.video_attribute_order() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NEW.offer_id IS NULL THEN RETURN NULL; END IF;
+ INSERT INTO public.video_order_attribution(order_item_id,click_id,creator_id,video_id)
+ SELECT NEW.id,k.id,v.creator_id,k.video_id FROM public.orders o
+ JOIN public.product_variants variant ON variant.id=NEW.variant_id
+ JOIN public.video_product_clicks k ON k.buyer_id=o.user_id AND k.product_id=variant.product_id
+ JOIN public.videos v ON v.id=k.video_id JOIN public.creator_profiles c ON c.id=v.creator_id
+ WHERE o.id=NEW.order_id AND o.checkout_session_id IS NOT NULL AND c.user_id<>o.user_id
+   AND k.clicked_at BETWEEN now()-interval '7 days' AND now() AND public.video_visible(v.id,o.user_id)
+   AND EXISTS(SELECT 1 FROM public.tagged_products t WHERE t.video_id=v.id AND t.product_id=variant.product_id)
+ ORDER BY k.clicked_at DESC,k.id DESC LIMIT 1 ON CONFLICT(order_item_id) DO NOTHING;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER video_attribute_order AFTER INSERT ON public.order_items
+ FOR EACH ROW EXECUTE FUNCTION public.video_attribute_order();
+
+ALTER TABLE public.content_reports ADD COLUMN decision_note text,ADD COLUMN reviewed_at timestamptz;
+CREATE FUNCTION public.video_report(p_actor uuid,p_type text,p_target uuid,p_reason text,p_details text,p_key uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE saved uuid; cached jsonb; scope text:='video.report';
+BEGIN
+ IF p_type='video' THEN
+   IF NOT public.video_visible(p_target,p_actor) THEN RETURN NULL; END IF;
+ ELSIF p_type='comment' THEN
+   IF NOT EXISTS(SELECT 1 FROM public.video_comments c WHERE c.id=p_target AND c.moderation_status='published'
+     AND NOT public.video_pair_blocked(p_actor,c.user_id) AND public.video_visible(c.video_id,p_actor)) THEN RETURN NULL; END IF;
+ ELSE RAISE invalid_parameter_value;
+ END IF;
+ cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_array(p_type,p_target,p_reason,p_details));
+ IF cached IS NOT NULL THEN RETURN cached; END IF;
+ PERFORM 1 FROM public.profiles WHERE id=p_actor FOR UPDATE;
+ SELECT id INTO saved FROM public.content_reports WHERE reporter_user_id=p_actor AND target_type=p_type
+  AND target_id=p_target AND status IN ('open','under_review') ORDER BY created_at LIMIT 1;
+ IF NOT FOUND THEN
+  INSERT INTO public.content_reports(reporter_user_id,target_type,target_id,reason_code,details)
+   VALUES(p_actor,p_type,p_target,p_reason,p_details) RETURNING id INTO saved;
+ END IF;
+ RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved));
+END $$;
+CREATE FUNCTION public.video_review_report(p_actor uuid,p_id uuid,p_status text,p_note text,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.content_reports; video uuid;
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'content.moderate') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO r FROM public.content_reports WHERE id=p_id AND target_type IN ('video','comment') FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF r.status NOT IN ('open','under_review') THEN RAISE EXCEPTION 'This report is closed.' USING ERRCODE='TP409'; END IF;
+ IF p_status='action_taken' THEN
+  IF r.target_type='comment' THEN
+   SELECT video_id INTO video FROM public.video_comments WHERE id=r.target_id;
+   PERFORM 1 FROM public.videos WHERE id=video FOR UPDATE;
+   UPDATE public.video_comments SET moderation_status='hidden',pinned=false,updated_at=now()
+    WHERE id=r.target_id AND moderation_status='published';
+  ELSIF EXISTS(SELECT 1 FROM public.videos WHERE id=r.target_id AND moderation_status='published') THEN
+   RAISE EXCEPTION 'Restrict or remove the video before closing this report as action taken.' USING ERRCODE='TP409';
+  END IF;
+ END IF;
+ UPDATE public.content_reports SET status=p_status,decision_note=p_note,reviewed_at=now(),reviewed_by=p_actor WHERE id=p_id;
+ PERFORM public.identity_audit(p_actor,'video.report.'||p_status,'content_report',p_id,p_trace);
+ RETURN jsonb_build_object('id',p_id,'status',p_status);
+END $$;
+
+CREATE FUNCTION public.video_set_publisher_policy(p_actor uuid,p_type text,p_enabled boolean,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'platform.admin') AND NOT EXISTS(
+   SELECT 1 FROM public.user_roles u JOIN public.roles r ON r.id=u.role_id
+   JOIN public.profiles p ON p.id=u.user_id AND p.account_status='active'
+   WHERE u.user_id=p_actor AND r.code='super_admin' AND u.organization_id IS NULL AND u.is_active AND u.grant_status='approved'
+ ) THEN RAISE insufficient_privilege; END IF;
+ UPDATE public.video_publishing_policy SET enabled=p_enabled WHERE publisher_type=p_type;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'video.publisher_policy.updated','publisher_policy',NULL,p_trace);
+ RETURN jsonb_build_object('publisherType',p_type,'enabled',p_enabled);
+END $$;
+
+DO $migration$
+DECLARE tab text;
+BEGIN
+ FOREACH tab IN ARRAY ARRAY['video_watch_sessions','video_product_clicks','video_order_attribution'] LOOP
+  EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',tab);
+  EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC,anon,authenticated',tab);
+  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   EXECUTE format('GRANT SELECT ON public.%I TO tailorpath_api',tab);
+   EXECUTE format('CREATE POLICY video_api_read ON public.%I FOR SELECT TO tailorpath_api USING (true)',tab);
+  END IF;
+ END LOOP;
+END
+$migration$;
+REVOKE ALL ON FUNCTION public.video_watch_progress(uuid,uuid,uuid,int),public.video_change_tag(uuid,uuid,uuid,uuid,boolean,int,text),
+ public.video_product_click(uuid,uuid,uuid),public.video_attribute_order(),public.video_report(uuid,text,uuid,text,text,uuid),
+ public.video_review_report(uuid,uuid,text,text,text),public.video_set_publisher_policy(uuid,text,boolean,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.video_watch_progress(uuid,uuid,uuid,int),public.video_change_tag(uuid,uuid,uuid,uuid,boolean,int,text),
+   public.video_product_click(uuid,uuid,uuid),public.video_report(uuid,text,uuid,text,text,uuid),public.video_review_report(uuid,uuid,text,text,text),
+   public.video_set_publisher_policy(uuid,text,boolean,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+-- References project public catalog metadata only and are checked again on every read.
+CREATE VIEW public.video_reference_targets AS
+ SELECT id,'store'::text AS kind,name AS title,NULL::text AS review FROM public.market_stores
+ UNION ALL SELECT id,'tailor',name,NULL::text FROM public.market_tailors
+ UNION ALL SELECT s.id,'service',s.name,NULL::text FROM public.services s
+  JOIN public.service_categories c ON c.id=s.category_id WHERE s.is_active AND c.is_active
+ UNION ALL SELECT id,'cad',definition->>'name',verification_status FROM public.pattern_template_versions
+  WHERE review_state='published' AND definition IS NOT NULL;
+CREATE TABLE public.video_references (
+ video_id uuid NOT NULL REFERENCES public.videos(id),kind text NOT NULL CHECK(kind IN ('store','tailor','service','cad')),
+ target_id uuid NOT NULL,PRIMARY KEY(video_id,kind,target_id)
+);
+ALTER TABLE public.video_references ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.video_references,public.video_reference_targets FROM PUBLIC,anon,authenticated;
+CREATE FUNCTION public.video_change_reference(p_actor uuid,p_org uuid,p_video uuid,p_kind text,p_target uuid,p_enabled boolean,p_trace text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE v public.videos;
+BEGIN
+ IF NOT public.video_can_publish(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+ SELECT d.* INTO v FROM public.videos d JOIN public.creator_profiles c ON c.id=d.creator_id
+  WHERE d.id=p_video AND c.user_id=p_actor AND d.organization_id IS NOT DISTINCT FROM p_org AND d.deleted_at IS NULL FOR UPDATE OF d;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF v.moderation_status NOT IN ('draft','changes_requested','unpublished','rejected') THEN
+   RAISE EXCEPTION 'Edit references on a video draft.' USING ERRCODE='TP409';
+ END IF;
+ IF p_enabled THEN
+  IF NOT EXISTS(SELECT 1 FROM public.video_reference_targets WHERE id=p_target AND kind=p_kind) THEN RETURN NULL; END IF;
+  INSERT INTO public.video_references VALUES(p_video,p_kind,p_target) ON CONFLICT DO NOTHING;
+  IF (SELECT count(*) FROM public.video_references WHERE video_id=p_video)>5 THEN
+   RAISE EXCEPTION 'A video may link up to five business or CAD references.' USING ERRCODE='TP409';
+  END IF;
+ ELSE DELETE FROM public.video_references WHERE video_id=p_video AND kind=p_kind AND target_id=p_target; END IF;
+ PERFORM public.identity_audit(p_actor,'video.reference.changed','video',p_video,p_trace);
+ RETURN jsonb_build_object('id',p_target,'enabled',p_enabled);
+END $$;
+REVOKE ALL ON FUNCTION public.video_change_reference(uuid,uuid,uuid,text,uuid,boolean,text) FROM PUBLIC,anon,authenticated;
+
+ALTER TABLE public.video_order_attribution ADD COLUMN rule_version smallint NOT NULL DEFAULT 1 CHECK(rule_version=1),
+ ADD COLUMN attribution_window_days smallint NOT NULL DEFAULT 7 CHECK(attribution_window_days=7);
+-- Read current values from the commerce source of truth. Unallocated order refunds conservatively withhold value.
+CREATE VIEW public.video_attribution_line_status AS
+ SELECT a.order_item_id,a.video_id,a.rule_version,a.recorded_at,
+  CASE WHEN o.status='cancelled' OR child.status<>'delivered' OR payment.id IS NULL THEN 0
+   WHEN payment.status='refunded' OR sums.unallocated>0 THEN 0
+   ELSE greatest(line.line_total_minor-sums.line_refund,0) END AS remaining_order_value_minor,
+  least(line.line_total_minor,sums.line_refund) AS processed_line_refund_minor,
+  sums.unallocated>0 AS has_unallocated_refund
+ FROM public.video_order_attribution a JOIN public.order_items line ON line.id=a.order_item_id
+ JOIN public.orders o ON o.id=line.order_id JOIN public.vendor_orders child ON child.id=line.vendor_order_id
+ LEFT JOIN LATERAL (SELECT p.id,p.status FROM public.payments p WHERE p.source_domain='product_order' AND p.source_id=o.id
+  AND p.status IN ('captured','reconciled','refunded','partially_refunded') ORDER BY p.id LIMIT 1) payment ON true
+ CROSS JOIN LATERAL (SELECT COALESCE(sum(r.amount_minor) FILTER (WHERE r.order_item_id=line.id),0) AS line_refund,
+  COALESCE(sum(r.amount_minor) FILTER (WHERE r.order_item_id IS NULL),0) AS unallocated
+  FROM public.refunds r WHERE r.payment_id=payment.id AND r.status='processed') sums;
+REVOKE ALL ON public.video_attribution_line_status FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  CREATE POLICY video_references_api ON public.video_references FOR SELECT TO tailorpath_api USING (true);
+  GRANT SELECT ON public.video_references,public.video_reference_targets,public.video_attribution_line_status TO tailorpath_api;
+  GRANT EXECUTE ON FUNCTION public.video_change_reference(uuid,uuid,uuid,text,uuid,boolean,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM public.roles r CROSS JOIN public.permissions p
+ WHERE r.code='content_moderator' AND p.code='admin.access' ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION public.video_clear_history(p_actor uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ DELETE FROM public.video_watch_sessions WHERE user_id=p_actor;
+ RETURN jsonb_build_object('cleared',true);
+END $$;
+REVOKE ALL ON FUNCTION public.video_clear_history(uuid) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.video_clear_history(uuid) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+
+CREATE FUNCTION public.video_retry_media_job(p_actor uuid,p_job uuid,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'content.moderate') THEN RAISE insufficient_privilege; END IF;
+ UPDATE public.background_jobs SET status='queued',attempts=0,run_after=now(),locked_at=NULL,locked_by=NULL,
+   completed_at=NULL,last_error=NULL,updated_at=now()
+ WHERE id=p_job AND status='dead_letter' AND job_type IN ('video.reconcile','video.expire_upload','video.delete_media');
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'video.media_job.retried','background_job',p_job,p_trace);
+ RETURN jsonb_build_object('id',p_job,'status','queued');
+END $$;
+REVOKE ALL ON FUNCTION public.video_retry_media_job(uuid,uuid,text) FROM PUBLIC,anon,authenticated;
+DO $migration$
+BEGIN
+ IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='tailorpath_api') THEN
+  GRANT EXECUTE ON FUNCTION public.video_retry_media_job(uuid,uuid,text) TO tailorpath_api;
+ END IF;
+END
+$migration$;
+-- <<< END MIGRATION: 0057_video_insights_commerce_and_safety.sql
+
+-- >>> BEGIN MIGRATION: 0058_digital_commerce_foundation.sql
+-- Digital commerce is independent of the physical order and payment workflows.
+-- Legacy Academy records retain their IDs and data. Legacy receipts cannot establish access.
+DO $$
+DECLARE table_name text;
+BEGIN
+  FOREACH table_name IN ARRAY ARRAY[
+    'courses', 'course_modules', 'course_lessons', 'course_enrollments', 'lesson_progress',
+    'pattern_licenses', 'marketplace_patterns', 'pattern_purchases', 'content_entitlements',
+    'subscription_plans', 'subscriptions'
+  ] LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
+    EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, anon, authenticated', table_name);
+  END LOOP;
+
+  IF to_regclass('storage.objects') IS NOT NULL THEN
+    CREATE POLICY digital_assets_server_only ON storage.objects AS RESTRICTIVE
+      FOR ALL TO anon, authenticated
+      USING (bucket_id NOT IN ('course-assets', 'purchased-patterns'))
+      WITH CHECK (bucket_id NOT IN ('course-assets', 'purchased-patterns'));
+    UPDATE storage.buckets SET public = false WHERE id IN ('course-assets', 'purchased-patterns');
+  END IF;
+END $$;
+
+CREATE TABLE public.digital_products (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code text NOT NULL UNIQUE CHECK (code ~ '^[a-z0-9][a-z0-9_-]{2,79}$'),
+  kind text NOT NULL CHECK (kind IN ('course', 'course_bundle', 'pattern', 'pattern_bundle', 'membership', 'capability')),
+  label text NOT NULL CHECK (char_length(trim(label)) BETWEEN 1 AND 160),
+  active boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.digital_resources (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  course_id uuid UNIQUE REFERENCES public.courses(id) ON DELETE RESTRICT,
+  pattern_id uuid UNIQUE REFERENCES public.marketplace_patterns(id) ON DELETE RESTRICT,
+  capability text UNIQUE CHECK (capability ~ '^[a-z][a-z0-9_.]{2,79}$'),
+  CHECK (num_nonnulls(course_id, pattern_id, capability) = 1),
+  CHECK (id = coalesce(course_id, pattern_id, id))
+);
+
+CREATE TABLE public.digital_product_resources (
+  product_id uuid NOT NULL REFERENCES public.digital_products(id) ON DELETE RESTRICT,
+  resource_id uuid NOT NULL REFERENCES public.digital_resources(id) ON DELETE RESTRICT,
+  PRIMARY KEY (product_id, resource_id)
+);
+
+CREATE TABLE public.digital_store_skus (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  product_id uuid NOT NULL REFERENCES public.digital_products(id) ON DELETE RESTRICT,
+  project_id text NOT NULL CHECK (project_id ~ '^proj[a-zA-Z0-9_-]+$'),
+  environment text NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  store text NOT NULL CHECK (store IN ('app_store', 'play_store')),
+  provider_app_id text NOT NULL CHECK (provider_app_id ~ '^app[a-zA-Z0-9_-]+$'),
+  provider_product_id text NOT NULL CHECK (provider_product_id ~ '^prod[a-zA-Z0-9_-]+$'),
+  store_sku text NOT NULL CHECK (char_length(store_sku) BETWEEN 1 AND 200),
+  base_plan text CHECK (base_plan IS NULL OR (store = 'play_store' AND base_plan ~ '^[a-z0-9-]{1,63}$')),
+  subscription_group text CHECK (subscription_group IS NULL OR (store = 'app_store' AND char_length(subscription_group) BETWEEN 1 AND 255)),
+  config_version integer NOT NULL DEFAULT 1 CHECK (config_version > 0),
+  sale_enabled boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (project_id, environment, provider_product_id),
+  UNIQUE NULLS NOT DISTINCT (project_id, environment, provider_app_id, store_sku, base_plan)
+);
+CREATE INDEX digital_store_skus_product_idx ON public.digital_store_skus(product_id, project_id, environment, store);
+
+CREATE TABLE public.digital_sku_storefronts (
+  sku_id uuid NOT NULL REFERENCES public.digital_store_skus(id) ON DELETE RESTRICT,
+  country text NOT NULL CHECK (country ~ '^[A-Z]{2}$'),
+  currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  PRIMARY KEY (sku_id, country)
+);
+
+CREATE TABLE public.digital_billing_accounts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+  project_id text NOT NULL CHECK (project_id ~ '^proj[a-zA-Z0-9_-]+$'),
+  environment text NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  last_snapshot_started_at timestamptz,
+  next_manual_at timestamptz NOT NULL DEFAULT '-infinity',
+  next_refresh_at timestamptz NOT NULL DEFAULT now() + interval '5 minutes',
+  refresh_until timestamptz NOT NULL DEFAULT now() + interval '2 days',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, project_id, environment)
+);
+CREATE INDEX digital_accounts_refresh_idx ON public.digital_billing_accounts(project_id, environment, next_refresh_at);
+
+CREATE TABLE public.digital_billing_events (
+  project_id text NOT NULL,
+  environment text NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  provider_event_id text NOT NULL CHECK (char_length(provider_event_id) BETWEEN 1 AND 255),
+  event_type text NOT NULL CHECK (char_length(event_type) BETWEEN 1 AND 80),
+  payload_sha256 text NOT NULL CHECK (payload_sha256 ~ '^[a-f0-9]{64}$'),
+  received_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, environment, provider_event_id)
+);
+
+CREATE TABLE public.digital_store_records (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  billing_account_id uuid NOT NULL REFERENCES public.digital_billing_accounts(id) ON DELETE RESTRICT,
+  sku_id uuid NOT NULL REFERENCES public.digital_store_skus(id) ON DELETE RESTRICT,
+  project_id text NOT NULL,
+  environment text NOT NULL,
+  store text NOT NULL CHECK (store IN ('app_store', 'play_store')),
+  kind text NOT NULL CHECK (kind IN ('purchase', 'subscription')),
+  provider_record_id text NOT NULL CHECK (char_length(provider_record_id) BETWEEN 1 AND 255),
+  store_transaction_id text NOT NULL CHECK (char_length(store_transaction_id) BETWEEN 1 AND 255),
+  status text NOT NULL CHECK (char_length(status) BETWEEN 1 AND 80),
+  auto_renewal text CHECK (char_length(auto_renewal) BETWEEN 1 AND 80),
+  accessible boolean NOT NULL,
+  starts_at timestamptz NOT NULL,
+  ends_at timestamptz,
+  verified_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (kind = 'purchase' OR NOT accessible OR ends_at IS NOT NULL),
+  UNIQUE (project_id, environment, store, kind, provider_record_id)
+);
+CREATE UNIQUE INDEX digital_store_purchase_transaction_uniq
+  ON public.digital_store_records(environment, store, store_transaction_id) WHERE kind = 'purchase';
+-- Subscription IDs can change on a product switch. A store transaction still has a single owner.
+CREATE TABLE public.digital_subscription_transactions (
+  environment text NOT NULL,
+  store text NOT NULL CHECK (store IN ('app_store', 'play_store')),
+  store_transaction_id text NOT NULL,
+  billing_account_id uuid NOT NULL REFERENCES public.digital_billing_accounts(id) ON DELETE RESTRICT,
+  PRIMARY KEY (environment, store, store_transaction_id)
+);
+CREATE INDEX digital_store_records_account_idx ON public.digital_store_records(billing_account_id, kind, id);
+
+CREATE TABLE public.digital_access_grants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+  resource_id uuid NOT NULL REFERENCES public.digital_resources(id) ON DELETE RESTRICT,
+  source text NOT NULL CHECK (source IN ('free', 'promotion', 'organization', 'admin')),
+  source_ref uuid NOT NULL,
+  organization_id uuid REFERENCES public.organizations(id) ON DELETE RESTRICT,
+  starts_at timestamptz NOT NULL DEFAULT now(),
+  ends_at timestamptz CHECK (ends_at > starts_at),
+  revoked_at timestamptz,
+  revocation_reason text CHECK (char_length(trim(revocation_reason)) BETWEEN 1 AND 500),
+  reason text NOT NULL CHECK (char_length(trim(reason)) BETWEEN 1 AND 500),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK ((source = 'organization') = (organization_id IS NOT NULL)),
+  CHECK ((revoked_at IS NULL) = (revocation_reason IS NULL)),
+  UNIQUE (user_id, resource_id, source, source_ref)
+);
+
+CREATE FUNCTION public.digital_audit_grant() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'Digital grant history must be retained.' USING ERRCODE = '23514';
+  END IF;
+  IF TG_OP = 'UPDATE' AND (
+    OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL OR
+    (to_jsonb(NEW) - ARRAY['revoked_at', 'revocation_reason']) <> (to_jsonb(OLD) - ARRAY['revoked_at', 'revocation_reason'])
+  ) THEN
+    RAISE EXCEPTION 'A digital grant can only be revoked once.' USING ERRCODE = '23514';
+  END IF;
+  PERFORM public.identity_audit(NULL,
+    CASE WHEN TG_OP = 'INSERT' THEN 'digital.access.granted' ELSE 'digital.access.revoked' END,
+    'digital_access_grant', NEW.id, NULL,
+    jsonb_build_object('source', NEW.source, 'resourceId', NEW.resource_id, 'databaseRole', session_user,
+      'reason', coalesce(NEW.revocation_reason, NEW.reason)));
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER digital_grant_history BEFORE INSERT OR UPDATE OR DELETE ON public.digital_access_grants
+  FOR EACH ROW EXECUTE FUNCTION public.digital_audit_grant();
+
+-- A mapped SKU cannot be reused for a different product or benefit. Set sale_enabled=false to retire it.
+CREATE FUNCTION public.digital_guard_catalog() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
+DECLARE product_key uuid;
+BEGIN
+  IF TG_TABLE_NAME = 'digital_products' THEN
+    IF NEW.kind IS DISTINCT FROM OLD.kind THEN
+      RAISE EXCEPTION 'Digital product kind is immutable.' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+  ELSIF TG_TABLE_NAME = 'digital_store_skus' THEN
+    IF TG_OP = 'DELETE' THEN
+      RAISE EXCEPTION 'Digital SKU mappings must be retained.' USING ERRCODE = '23514';
+    ELSIF TG_OP = 'UPDATE' THEN
+      IF (to_jsonb(NEW) - ARRAY['sale_enabled', 'config_version']) <> (to_jsonb(OLD) - ARRAY['sale_enabled', 'config_version'])
+        OR NEW.config_version < OLD.config_version THEN
+        RAISE EXCEPTION 'Digital SKU identity is immutable.' USING ERRCODE = '23514';
+      END IF;
+    ELSE
+      PERFORM 1 FROM public.digital_products WHERE id = NEW.product_id FOR UPDATE;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    RAISE EXCEPTION 'Replace digital product resources before mapping a SKU.' USING ERRCODE = '23514';
+  END IF;
+  product_key := CASE WHEN TG_OP = 'DELETE' THEN OLD.product_id ELSE NEW.product_id END;
+  PERFORM 1 FROM public.digital_products WHERE id = product_key FOR UPDATE;
+  IF EXISTS (SELECT 1 FROM public.digital_store_skus WHERE product_id = product_key) THEN
+    RAISE EXCEPTION 'Resources of a mapped digital product are immutable.' USING ERRCODE = '23514';
+  END IF;
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER digital_product_kind_immutable BEFORE UPDATE ON public.digital_products
+  FOR EACH ROW EXECUTE FUNCTION public.digital_guard_catalog();
+CREATE TRIGGER digital_resource_identity_immutable BEFORE UPDATE ON public.digital_resources
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TRIGGER digital_sku_identity_immutable BEFORE INSERT OR UPDATE OR DELETE ON public.digital_store_skus
+  FOR EACH ROW EXECUTE FUNCTION public.digital_guard_catalog();
+CREATE TRIGGER digital_sku_resources_immutable BEFORE INSERT OR UPDATE OR DELETE ON public.digital_product_resources
+  FOR EACH ROW EXECUTE FUNCTION public.digital_guard_catalog();
+
+CREATE FUNCTION public.digital_course_product(p_product uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.digital_products p
+    JOIN public.digital_product_resources pr ON pr.product_id = p.id
+    JOIN public.digital_resources r ON r.id = pr.resource_id
+    WHERE p.id = p_product AND p.kind IN ('course', 'course_bundle', 'membership')
+    GROUP BY p.kind
+    HAVING bool_and(r.course_id IS NOT NULL) AND (p.kind <> 'course' OR count(*) = 1)
+  )
+$$;
+
+CREATE FUNCTION public.digital_product_offer(p_product uuid, p_project text, p_environment text, p_store text, p_app text, p_country text)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  SELECT jsonb_build_object('id', p.id, 'label', p.label, 'kind', p.kind, 'offer', (
+    SELECT jsonb_build_object('store', s.store, 'sku', s.store_sku, 'basePlan', s.base_plan,
+      'subscriptionGroup', s.subscription_group, 'currency', f.currency, 'configurationVersion', s.config_version,
+      'providerProductId', s.provider_product_id, 'providerAppId', s.provider_app_id)
+    FROM public.digital_store_skus s
+    JOIN public.digital_sku_storefronts f ON f.sku_id = s.id AND f.country = p_country
+    WHERE s.product_id = p.id AND s.project_id = p_project AND s.environment = p_environment
+      AND s.store = p_store AND s.provider_app_id = p_app AND s.sale_enabled AND public.digital_course_product(p.id)
+      AND NOT EXISTS (
+        SELECT 1 FROM public.digital_product_resources pr JOIN public.courses c ON c.id = pr.resource_id
+        WHERE pr.product_id = p.id AND c.moderation_status <> 'published'
+      )
+    ORDER BY s.config_version DESC, s.id LIMIT 1
+  ))
+  FROM public.digital_products p WHERE p.id = p_product AND p.active
+$$;
+
+CREATE FUNCTION public.digital_begin_billing(p_user uuid, p_project text, p_environment text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE billing_id uuid;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_user AND account_status = 'active') THEN
+    RAISE EXCEPTION 'Account is unavailable.' USING ERRCODE = '42501';
+  END IF;
+  INSERT INTO public.digital_billing_accounts(user_id, project_id, environment)
+  VALUES (p_user, p_project, p_environment)
+  ON CONFLICT (user_id, project_id, environment)
+    DO UPDATE SET refresh_until = greatest(digital_billing_accounts.refresh_until, now() + interval '2 days'),
+      next_refresh_at = least(digital_billing_accounts.next_refresh_at, now() + interval '5 minutes')
+  RETURNING id INTO billing_id;
+  RETURN billing_id;
+END $$;
+
+CREATE FUNCTION public.digital_queue_refresh(p_user uuid, p_project text, p_environment text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE billing_id uuid;
+BEGIN
+  UPDATE public.digital_billing_accounts SET next_manual_at = now() + interval '1 minute'
+  WHERE user_id = p_user AND project_id = p_project AND environment = p_environment AND next_manual_at <= now()
+    AND EXISTS (SELECT 1 FROM public.profiles WHERE id = p_user AND account_status = 'active')
+  RETURNING id INTO billing_id;
+  IF billing_id IS NULL THEN RETURN false; END IF;
+  INSERT INTO public.background_jobs(job_type, payload, priority)
+  VALUES ('digital.reconcile', jsonb_build_object('billingAccountId', billing_id), 60);
+  RETURN true;
+END $$;
+
+CREATE FUNCTION public.digital_receive_event(
+  p_project text, p_environment text, p_event text, p_type text, p_hash text, p_accounts uuid[]
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+  INSERT INTO public.digital_billing_events(project_id, environment, provider_event_id, event_type, payload_sha256)
+  VALUES (p_project, p_environment, p_event, p_type, p_hash) ON CONFLICT DO NOTHING;
+  IF NOT FOUND THEN RETURN false; END IF;
+  INSERT INTO public.background_jobs(job_type, payload, priority)
+  SELECT 'digital.reconcile', jsonb_build_object('billingAccountId', a.id, 'eventId', p_event), 75
+  FROM public.digital_billing_accounts a
+  WHERE a.id = ANY(p_accounts) AND a.project_id = p_project AND a.environment = p_environment;
+  RETURN true;
+END $$;
+
+CREATE FUNCTION public.digital_schedule_reconciliation(p_project text, p_environment text) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE scheduled integer;
+BEGIN
+  WITH due AS (
+    SELECT a.id FROM public.digital_billing_accounts a
+    JOIN public.profiles p ON p.id = a.user_id AND p.account_status = 'active'
+    WHERE a.project_id = p_project AND a.environment = p_environment AND a.next_refresh_at <= now()
+      AND (a.refresh_until > now() OR EXISTS (
+        SELECT 1 FROM public.digital_store_records r WHERE r.billing_account_id = a.id
+          AND r.accessible AND (r.ends_at IS NULL OR r.ends_at > now())
+      ))
+    ORDER BY a.next_refresh_at, a.id LIMIT 15 FOR UPDATE OF a SKIP LOCKED
+  ), rescheduled AS (
+    UPDATE public.digital_billing_accounts a SET next_refresh_at = now() + interval '1 hour'
+    FROM due WHERE a.id = due.id RETURNING a.id
+  )
+  INSERT INTO public.background_jobs(job_type, payload, priority, max_attempts)
+  SELECT 'digital.reconcile', jsonb_build_object('billingAccountId', id), 30, 4 FROM rescheduled;
+  GET DIAGNOSTICS scheduled = ROW_COUNT;
+  RETURN scheduled;
+END $$;
+
+CREATE FUNCTION public.digital_snapshot_request(p_id uuid, p_project text, p_environment text) RETURNS text
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  SELECT clock_timestamp()::text
+  FROM public.digital_billing_accounts WHERE id = p_id AND project_id = p_project AND environment = p_environment
+$$;
+
+CREATE FUNCTION public.digital_snapshot_skus(p_project text, p_environment text, p_products text[])
+RETURNS TABLE("productId" text, "appId" text, store text, sku text, "basePlan" text, recurring boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  SELECT s.provider_product_id, s.provider_app_id, s.store, s.store_sku, s.base_plan, p.kind = 'membership'
+  FROM public.digital_store_skus s JOIN public.digital_products p ON p.id = s.product_id
+  WHERE s.project_id = p_project AND s.environment = p_environment AND s.provider_product_id = ANY(p_products)
+    AND public.digital_course_product(p.id)
+$$;
+
+CREATE FUNCTION public.digital_apply_snapshot(p_account uuid, p_observed timestamptz, p_entries jsonb, p_request text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE account public.digital_billing_accounts;
+DECLARE entry record;
+DECLARE sku public.digital_store_skus;
+DECLARE previous public.digital_store_records;
+DECLARE updated_id uuid;
+DECLARE eligible_ids uuid[] := '{}';
+DECLARE has_records boolean := false;
+BEGIN
+  SELECT * INTO account FROM public.digital_billing_accounts WHERE id = p_account FOR UPDATE;
+  IF NOT FOUND OR p_observed IS NULL OR p_observed > clock_timestamp()
+    OR p_observed <= account.last_snapshot_started_at THEN RETURN false;
+  END IF;
+
+  FOR entry IN SELECT * FROM jsonb_to_recordset(p_entries) AS e(
+    kind text, store text, "productId" text, "recordId" text, "storeTransactionId" text,
+    "customerId" uuid, "originalCustomerId" uuid, environment text, ownership text, "appId" text, status text,
+    accessible boolean, "startsAt" timestamptz, "endsAt" timestamptz, "autoRenewal" text
+  ) ORDER BY store, kind, "storeTransactionId"
+  LOOP
+    IF entry."customerId" IS DISTINCT FROM account.id OR entry."originalCustomerId" IS DISTINCT FROM account.id
+      OR entry.environment IS DISTINCT FROM account.environment OR entry.ownership IS DISTINCT FROM 'purchased' THEN
+      CONTINUE;
+    END IF;
+
+    SELECT s.* INTO sku FROM public.digital_store_skus s JOIN public.digital_products p ON p.id = s.product_id
+    WHERE s.project_id = account.project_id AND s.environment = account.environment
+      AND s.provider_product_id = entry."productId" AND s.store = entry.store AND s.provider_app_id = entry."appId"
+      AND (entry.kind = 'subscription') = (p.kind = 'membership')
+      AND public.digital_course_product(p.id);
+    IF NOT FOUND THEN CONTINUE; END IF;
+
+    -- Serialize by store transaction before resolving global ownership.
+    PERFORM pg_advisory_xact_lock(hashtextextended(account.environment || ':' || entry.store || ':' || entry.kind || ':' || entry."storeTransactionId", 0));
+    IF entry.kind = 'subscription' THEN
+      INSERT INTO public.digital_subscription_transactions(environment, store, store_transaction_id, billing_account_id)
+      VALUES (account.environment, entry.store, entry."storeTransactionId", account.id) ON CONFLICT DO NOTHING;
+      IF NOT EXISTS (
+        SELECT 1 FROM public.digital_subscription_transactions
+        WHERE environment = account.environment AND store = entry.store
+          AND store_transaction_id = entry."storeTransactionId" AND billing_account_id = account.id
+      ) THEN CONTINUE; END IF;
+    ELSE
+      IF EXISTS (
+        SELECT 1 FROM public.digital_store_records r
+        WHERE r.environment = account.environment AND r.store = entry.store AND r.kind = 'purchase'
+          AND r.store_transaction_id = entry."storeTransactionId" AND
+          (r.billing_account_id, r.provider_record_id) <> (account.id, entry."recordId")
+      ) THEN CONTINUE; END IF;
+    END IF;
+
+    SELECT * INTO previous FROM public.digital_store_records r
+    WHERE r.project_id = account.project_id AND r.environment = account.environment AND r.store = entry.store
+      AND r.kind = entry.kind AND r.provider_record_id = entry."recordId";
+    entry.accessible := coalesce(entry.accessible, false) AND
+      (entry.kind = 'purchase' AND entry.status = 'owned' OR
+       entry.kind = 'subscription' AND entry.status IN ('active', 'trialing', 'in_grace_period') AND entry."endsAt" IS NOT NULL);
+
+    INSERT INTO public.digital_store_records(
+      billing_account_id, sku_id, project_id, environment, store, kind, provider_record_id, store_transaction_id,
+      status, auto_renewal, accessible, starts_at, ends_at, verified_at
+    ) VALUES (
+      account.id, sku.id, account.project_id, account.environment, entry.store, entry.kind, entry."recordId",
+      entry."storeTransactionId", entry.status, entry."autoRenewal", entry.accessible, entry."startsAt", entry."endsAt", p_observed
+    ) ON CONFLICT (project_id, environment, store, kind, provider_record_id)
+    DO UPDATE SET sku_id = EXCLUDED.sku_id, status = EXCLUDED.status, auto_renewal = EXCLUDED.auto_renewal,
+      accessible = EXCLUDED.accessible, ends_at = EXCLUDED.ends_at, verified_at = EXCLUDED.verified_at,
+      starts_at = CASE WHEN digital_store_records.kind = 'subscription' THEN EXCLUDED.starts_at ELSE digital_store_records.starts_at END,
+      store_transaction_id = EXCLUDED.store_transaction_id
+    WHERE digital_store_records.billing_account_id = EXCLUDED.billing_account_id AND
+      (digital_store_records.kind = 'subscription' OR
+        (digital_store_records.sku_id, digital_store_records.store_transaction_id) = (EXCLUDED.sku_id, EXCLUDED.store_transaction_id))
+    RETURNING id INTO updated_id;
+
+    IF updated_id IS NOT NULL THEN
+      eligible_ids := array_append(eligible_ids, updated_id);
+      has_records := true;
+      IF previous.id IS NULL OR (previous.accessible, previous.status, previous.sku_id, previous.auto_renewal, previous.ends_at)
+        IS DISTINCT FROM (entry.accessible, entry.status, sku.id, entry."autoRenewal", entry."endsAt") THEN
+        PERFORM public.identity_audit(NULL, 'digital.provider_state.changed', 'digital_store_record', updated_id, p_request,
+          jsonb_build_object('status', entry.status, 'accessible', entry.accessible, 'productId', sku.product_id,
+            'endsAt', entry."endsAt", 'autoRenewal', entry."autoRenewal"));
+      END IF;
+    END IF;
+  END LOOP;
+
+  -- Only a complete provider snapshot may remove access when an item disappears.
+  FOR updated_id IN
+    UPDATE public.digital_store_records SET accessible = false, status = 'unavailable', verified_at = p_observed
+    WHERE billing_account_id = account.id AND accessible AND NOT (id = ANY(eligible_ids))
+    RETURNING id
+  LOOP
+    PERFORM public.identity_audit(NULL, 'digital.provider_state.changed', 'digital_store_record', updated_id, p_request,
+      jsonb_build_object('status', 'unavailable', 'accessible', false));
+  END LOOP;
+
+  UPDATE public.digital_billing_accounts SET last_snapshot_started_at = p_observed,
+    next_refresh_at = now() + CASE WHEN has_records THEN interval '1 hour' ELSE interval '15 minutes' END
+  WHERE id = account.id;
+  RETURN true;
+END $$;
+
+CREATE FUNCTION public.digital_access_sources(p_user uuid, p_project text, p_environment text, p_resource uuid)
+RETURNS TABLE(id uuid, resource_id uuid, source text, status text, active boolean, expires_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  WITH actor AS (SELECT id FROM public.profiles WHERE id = p_user AND account_status = 'active')
+  SELECT g.id, g.resource_id, g.source,
+    CASE WHEN g.revoked_at IS NOT NULL THEN 'revoked'
+      WHEN g.ends_at <= now() THEN 'expired' ELSE 'granted' END,
+    g.revoked_at IS NULL AND g.starts_at <= now() AND (g.ends_at IS NULL OR g.ends_at > now())
+      AND (g.organization_id IS NULL OR public.app_is_org_member(p_user, g.organization_id)),
+    g.ends_at
+  FROM actor a JOIN public.digital_access_grants g ON g.user_id = a.id
+  WHERE p_resource IS NULL OR g.resource_id = p_resource
+  UNION ALL
+  SELECT r.id, pr.resource_id, r.kind, r.status,
+    r.accessible AND r.starts_at <= now() AND (r.ends_at IS NULL OR r.ends_at > now())
+      AND r.verified_at > now() - interval '24 hours', r.ends_at
+  FROM actor a JOIN public.digital_billing_accounts ba ON ba.user_id = a.id
+    AND ba.project_id = p_project AND ba.environment = p_environment
+  JOIN public.digital_store_records r ON r.billing_account_id = ba.id
+  JOIN public.digital_store_skus s ON s.id = r.sku_id
+  JOIN public.digital_product_resources pr ON pr.product_id = s.product_id
+  WHERE p_resource IS NULL OR pr.resource_id = p_resource
+$$;
+
+CREATE FUNCTION public.digital_has_access(p_user uuid, p_project text, p_environment text, p_resource uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  SELECT p_resource IS NOT NULL AND EXISTS (
+    SELECT 1 FROM public.digital_access_sources(p_user, p_project, p_environment, p_resource) WHERE active
+  )
+$$;
+
+CREATE FUNCTION public.digital_store_history(p_user uuid, p_project text, p_environment text, p_kind text, p_after uuid, p_limit integer)
+RETURNS TABLE(id uuid, "productId" uuid, store text, status text, "autoRenewal" text, "startsAt" timestamptz,
+  "endsAt" timestamptz, "verifiedAt" timestamptz, active boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  SELECT r.id, s.product_id, r.store, r.status, r.auto_renewal, r.starts_at, r.ends_at, r.verified_at,
+    r.accessible AND r.starts_at <= now() AND (r.ends_at IS NULL OR r.ends_at > now())
+      AND r.verified_at > now() - interval '24 hours'
+  FROM public.digital_billing_accounts a JOIN public.digital_store_records r ON r.billing_account_id = a.id
+  JOIN public.digital_store_skus s ON s.id = r.sku_id
+  JOIN public.profiles p ON p.id = a.user_id AND p.account_status = 'active'
+  WHERE a.user_id = p_user AND a.project_id = p_project AND a.environment = p_environment AND r.kind = p_kind
+    AND (p_after IS NULL OR r.id > p_after)
+  ORDER BY r.id LIMIT least(greatest(p_limit, 1), 101)
+$$;
+
+DO $$
+DECLARE table_name text;
+BEGIN
+  FOREACH table_name IN ARRAY ARRAY[
+    'digital_products', 'digital_resources', 'digital_product_resources', 'digital_store_skus',
+    'digital_sku_storefronts', 'digital_billing_accounts', 'digital_billing_events',
+    'digital_store_records', 'digital_subscription_transactions', 'digital_access_grants'
+  ] LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
+    EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, anon, authenticated', table_name);
+  END LOOP;
+END $$;
+
+REVOKE ALL ON FUNCTION public.digital_audit_grant(), public.digital_guard_catalog(), public.digital_course_product(uuid),
+  public.digital_product_offer(uuid,text,text,text,text,text), public.digital_begin_billing(uuid,text,text),
+  public.digital_queue_refresh(uuid,text,text), public.digital_receive_event(text,text,text,text,text,uuid[]),
+  public.digital_schedule_reconciliation(text,text), public.digital_snapshot_request(uuid,text,text),
+  public.digital_snapshot_skus(text,text,text[]),
+  public.digital_apply_snapshot(uuid,timestamptz,jsonb,text), public.digital_access_sources(uuid,text,text,uuid),
+  public.digital_has_access(uuid,text,text,uuid), public.digital_store_history(uuid,text,text,text,uuid,integer)
+FROM PUBLIC, anon, authenticated;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tailorpath_api') THEN
+    GRANT EXECUTE ON FUNCTION public.digital_product_offer(uuid,text,text,text,text,text),
+      public.digital_begin_billing(uuid,text,text), public.digital_queue_refresh(uuid,text,text),
+      public.digital_receive_event(text,text,text,text,text,uuid[]), public.digital_access_sources(uuid,text,text,uuid),
+      public.digital_has_access(uuid,text,text,uuid), public.digital_store_history(uuid,text,text,text,uuid,integer)
+    TO tailorpath_api;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tailorpath_worker') THEN
+    GRANT EXECUTE ON FUNCTION public.digital_schedule_reconciliation(text,text), public.digital_snapshot_request(uuid,text,text),
+      public.digital_snapshot_skus(text,text,text[]),
+      public.digital_apply_snapshot(uuid,timestamptz,jsonb,text) TO tailorpath_worker;
+  END IF;
+END $$;
+-- <<< END MIGRATION: 0058_digital_commerce_foundation.sql
+
+-- >>> BEGIN MIGRATION: 0059_institutional_identity.sql
+-- Extend the shared partner application flow for institutional buyer verification.
+ALTER TABLE public.verification_requests DROP CONSTRAINT verification_requests_partner_type_check;
+ALTER TABLE public.verification_requests ADD CONSTRAINT verification_requests_partner_type_check
+ CHECK (partner_type IN ('vendor','technician','tailor_business','creator','local_store','boutique','trainer','institution'));
+INSERT INTO public.roles(code,name,description,scope,is_system)
+ VALUES('institutional_buyer','Institutional Buyer','Verified institutional buyer organization','organization',true)
+ ON CONFLICT(code) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.identity_open_application(p_user uuid,p_type text,p_org uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE app public.verification_requests;
+BEGIN
+ IF p_type='institution' AND p_org IS NULL THEN RAISE insufficient_privilege; END IF;
+ PERFORM 1 FROM public.profiles WHERE id=p_user AND account_status='active' FOR UPDATE;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ IF p_org IS NOT NULL THEN
+  PERFORM 1 FROM public.organizations o WHERE o.id=p_org AND o.is_active AND o.owner_user_id=p_user
+   AND (o.org_type=p_type OR (p_type='vendor' AND o.org_type IN ('local_store','wholesale_supplier','garment_manufacturer'))) FOR UPDATE;
+  IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ END IF;
+ SELECT * INTO app FROM public.verification_requests WHERE applicant_user_id=p_user AND creation_key=p_key;
+ IF FOUND AND (app.partner_type<>p_type OR app.organization_id IS DISTINCT FROM p_org) THEN
+  RAISE EXCEPTION 'Application key already belongs to a different draft' USING ERRCODE='TP409';
+ END IF;
+ IF NOT FOUND THEN
+   SELECT * INTO app FROM public.verification_requests WHERE applicant_user_id=p_user AND partner_type=p_type
+    AND organization_id IS NOT DISTINCT FROM p_org AND status NOT IN ('withdrawn','rejected')
+    ORDER BY created_at DESC LIMIT 1;
+ END IF;
+ IF NOT FOUND THEN
+  INSERT INTO public.verification_requests(applicant_user_id,partner_type,organization_id,creation_key,submitted_payload)
+   VALUES(p_user,p_type,p_org,p_key,p_data) RETURNING * INTO app;
+  PERFORM public.identity_audit(p_user,'application.draft','partner_application',app.id,p_request);
+ END IF;
+ RETURN to_jsonb(app)-'document_paths';
+END $$;
+
+CREATE OR REPLACE FUNCTION public.identity_partner_transition(p_actor uuid,p_id uuid,p_action text,p_reason text,p_payload jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE app public.verification_requests; org public.organizations; next_status text; role_code text; applicant_action boolean;
+BEGIN
+ applicant_action:=p_action IN ('submit','withdraw');
+ IF NOT applicant_action AND NOT public.identity_has_permission(p_actor,'partners.approve') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO app FROM public.verification_requests
+ WHERE id=p_id AND (NOT applicant_action OR applicant_user_id=p_actor) FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF NOT applicant_action AND p_actor=app.applicant_user_id THEN RAISE insufficient_privilege; END IF;
+ next_status:=CASE
+   WHEN p_action='submit' AND app.status IN ('submitted','resubmitted') AND p_payload=app.submitted_payload THEN app.status
+   WHEN p_action='submit' AND app.status='draft' AND p_payload=app.submitted_payload THEN 'submitted'
+   WHEN p_action='submit' AND app.status IN ('changes_requested','reverification_required') AND p_payload=app.submitted_payload THEN 'resubmitted'
+   WHEN p_action='withdraw' AND app.status IN ('draft','submitted','under_review','changes_requested','resubmitted','reverification_required') THEN 'withdrawn'
+   WHEN p_action='start_review' AND app.status IN ('submitted','resubmitted') THEN 'under_review'
+   WHEN p_action IN ('approve','reject','request_changes') AND app.status='under_review' THEN
+     CASE p_action WHEN 'approve' THEN 'approved' WHEN 'reject' THEN 'rejected' ELSE 'changes_requested' END
+   WHEN p_action='suspend' AND app.status='approved' THEN 'suspended'
+   WHEN p_action='require_reverification' AND app.status IN ('approved','suspended') THEN 'reverification_required'
+ END;
+ IF next_status IS NULL THEN RAISE EXCEPTION 'Application state has changed' USING ERRCODE='TP409'; END IF;
+ IF next_status IN ('submitted','resubmitted') AND EXISTS (
+   SELECT 1 FROM public.verification_documents WHERE application_id=app.id AND status='uploading' AND retain_until>now()
+ ) THEN RAISE EXCEPTION 'Finish or remove pending uploads before submitting' USING ERRCODE='TP409'; END IF;
+ IF next_status IN ('rejected','withdrawn') THEN
+   UPDATE public.verification_documents SET retain_until=now()+interval '30 days'
+    WHERE application_id=app.id AND status='available';
+ END IF;
+ IF next_status=app.status THEN RETURN to_jsonb(app)-'document_paths'; END IF;
+ IF NOT applicant_action AND p_action<>'start_review' AND NULLIF(trim(p_reason),'') IS NULL
+  THEN RAISE invalid_parameter_value; END IF;
+
+ role_code:=CASE app.partner_type WHEN 'tailor_business' THEN 'tailor_owner' WHEN 'boutique' THEN 'boutique_owner'
+  WHEN 'vendor' THEN 'vendor_owner' WHEN 'local_store' THEN 'vendor_owner' WHEN 'institution' THEN 'institutional_buyer' ELSE app.partner_type END;
+ IF app.organization_id IS NOT NULL THEN
+   SELECT * INTO org FROM public.organizations WHERE id=app.organization_id FOR UPDATE;
+   IF next_status IN ('submitted','resubmitted','approved') AND (
+     NOT org.is_active OR org.owner_user_id<>app.applicant_user_id OR
+     NOT EXISTS (SELECT 1 FROM public.organization_members
+      WHERE organization_id=org.id AND user_id=app.applicant_user_id AND member_role='owner' AND status='active') OR
+     NOT (org.org_type=app.partner_type OR (app.partner_type='vendor' AND org.org_type IN ('local_store','wholesale_supplier','garment_manufacturer')))
+   ) THEN RAISE insufficient_privilege; END IF;
+ END IF;
+ IF next_status IN ('submitted','resubmitted','approved') AND
+   (app.partner_type IN ('tailor_business','boutique','vendor','local_store','institution')) <> (app.organization_id IS NOT NULL)
+   THEN RAISE EXCEPTION 'Select a matching business organization' USING ERRCODE='TP409'; END IF;
+
+ IF next_status='approved' THEN
+   IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id=app.applicant_user_id AND account_status='active')
+     THEN RAISE EXCEPTION 'The applicant account is unavailable' USING ERRCODE='TP409'; END IF;
+   IF app.organization_id IS NULL THEN
+     INSERT INTO public.user_roles(user_id,role_id,granted_by)
+     SELECT app.applicant_user_id,id,p_actor FROM public.roles WHERE code=role_code
+     ON CONFLICT (user_id,role_id) WHERE organization_id IS NULL DO UPDATE SET is_active=true,granted_by=EXCLUDED.granted_by;
+   ELSE
+     INSERT INTO public.user_roles(user_id,role_id,organization_id,granted_by)
+     SELECT app.applicant_user_id,id,app.organization_id,p_actor FROM public.roles WHERE code=role_code
+     ON CONFLICT (user_id,role_id,organization_id) WHERE organization_id IS NOT NULL DO UPDATE SET is_active=true,granted_by=EXCLUDED.granted_by;
+     UPDATE public.organizations SET verification_status='approved' WHERE id=app.organization_id;
+   END IF;
+ ELSIF next_status IN ('suspended','reverification_required') THEN
+   UPDATE public.user_roles ur SET is_active=false,grant_status='suspended' FROM public.roles r
+    WHERE r.id=ur.role_id AND r.code=role_code AND ur.user_id=app.applicant_user_id
+      AND ur.organization_id IS NOT DISTINCT FROM app.organization_id;
+   UPDATE public.organizations SET verification_status=next_status WHERE id=app.organization_id AND owner_user_id=app.applicant_user_id;
+ END IF;
+ INSERT INTO public.partner_application_history(application_id,actor_user_id,previous_status,next_status,reason)
+ VALUES(app.id,p_actor,app.status,next_status,p_reason);
+ UPDATE public.verification_requests SET status=next_status,
+   submitted_at=CASE WHEN p_action='submit' THEN now() ELSE submitted_at END,
+   reviewed_by=CASE WHEN applicant_action THEN reviewed_by ELSE p_actor END,
+   reviewed_at=CASE WHEN applicant_action THEN reviewed_at ELSE now() END,
+   review_notes=CASE WHEN applicant_action THEN review_notes ELSE p_reason END,
+   rejection_reason=CASE WHEN next_status='rejected' THEN p_reason ELSE NULL END
+ WHERE id=app.id RETURNING * INTO app;
+ PERFORM public.identity_audit(p_actor,'application.'||next_status,'partner_application',app.id,p_request);
+ INSERT INTO public.notifications(user_id,category,title,body,deep_link)
+ VALUES(app.applicant_user_id,'partner','Partner application updated',replace(initcap(next_status),'_',' '),'/identity/partners/'||app.id);
+ RETURN to_jsonb(app)-'document_paths';
+END $$;
+
+CREATE OR REPLACE FUNCTION public.identity_begin_document(p_user uuid,p_application uuid,p_doc uuid,p_path text,
+ p_kind text,p_type text,p_size integer,p_replace uuid)
+RETURNS uuid LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE app public.verification_requests;
+BEGIN
+ SELECT * INTO app FROM public.verification_requests WHERE id=p_application AND applicant_user_id=p_user
+  AND status IN ('draft','changes_requested','reverification_required') FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p_kind='business_registration' AND app.partner_type NOT IN ('vendor','local_store','boutique','institution')
+   OR p_kind='certificate' AND app.partner_type NOT IN ('technician','creator','trainer')
+   OR p_kind='portfolio' AND app.partner_type IN ('vendor','local_store')
+   THEN RETURN NULL; END IF;
+ IF p_replace IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.verification_documents WHERE id=p_replace
+  AND application_id=p_application AND document_kind=p_kind AND status='available') THEN RETURN NULL; END IF;
+ IF EXISTS (SELECT 1 FROM public.verification_documents WHERE application_id=p_application
+   AND status IN ('uploading','available') AND id IS DISTINCT FROM p_replace
+   GROUP BY application_id HAVING count(*)>=20) THEN RETURN NULL; END IF;
+ INSERT INTO public.verification_documents(id,application_id,object_path,document_kind,file_type,file_size,retain_until)
+ VALUES(p_doc,p_application,p_path,p_kind,p_type,p_size,now()+interval '1 day');
+ RETURN p_doc;
+END $$;
+
+CREATE FUNCTION public.b2b_reverify_legal_identity() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+  IF OLD.org_type = 'institution' AND OLD.verification_status = 'approved'
+    AND (NEW.legal_name,NEW.gstin,NEW.pan) IS DISTINCT FROM (OLD.legal_name,OLD.gstin,OLD.pan) THEN
+    NEW.verification_status := 'reverification_required';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER b2b_reverify_legal_identity BEFORE UPDATE OF legal_name,gstin,pan ON public.organizations
+  FOR EACH ROW EXECUTE FUNCTION public.b2b_reverify_legal_identity();
+REVOKE ALL ON FUNCTION public.b2b_reverify_legal_identity() FROM PUBLIC,anon,authenticated;
+-- <<< END MIGRATION: 0059_institutional_identity.sql
+
+-- >>> BEGIN MIGRATION: 0060_b2b_procurement_foundation.sql
+CREATE TABLE public.b2b_institutions (
+  organization_id uuid PRIMARY KEY REFERENCES public.organizations(id) ON DELETE RESTRICT,
+  buyer_type text NOT NULL CHECK (buyer_type IN ('education','corporate','healthcare','hospitality','industrial','retail','public_institution','nonprofit','other')),
+  procurement_email text NOT NULL,
+  finance_email text NOT NULL,
+  preferences jsonb NOT NULL DEFAULT '{}',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.b2b_units (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.organizations(id) ON DELETE RESTRICT,
+  parent_id uuid,
+  kind text NOT NULL CHECK (kind IN ('business_unit','department','branch','campus','cost_center','project','delivery_location')),
+  code text NOT NULL CHECK (code ~ '^[A-Z0-9][A-Z0-9_-]{1,31}$'),
+  name text NOT NULL CHECK (char_length(trim(name)) BETWEEN 1 AND 120),
+  delivery_address jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (organization_id,id), UNIQUE (organization_id,code),
+  FOREIGN KEY (organization_id,parent_id) REFERENCES public.b2b_units(organization_id,id),
+  CHECK (parent_id IS DISTINCT FROM id),
+  CHECK ((kind='delivery_location') = (delivery_address IS NOT NULL))
+);
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('b2b.read','b2b','Read scoped procurement records'),
+ ('b2b.request','b2b','Prepare a procurement requisition'),
+ ('b2b.budget.read','b2b','Read scoped procurement budgets'),
+ ('b2b.approve','b2b','Decide assigned approval steps'),
+ ('b2b.source','b2b','Manage institutional sourcing'),
+ ('b2b.inspect','b2b','Record quality decisions when enabled'),
+ ('b2b.receive','b2b','Record institutional receipts when enabled')
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO public.organization_permissions(member_role,permission_code) VALUES
+ ('b2b_procurement_manager','b2b.read'),('b2b_procurement_manager','b2b.request'),('b2b_procurement_manager','b2b.source'),
+ ('b2b_department_manager','b2b.read'),('b2b_department_manager','b2b.request'),('b2b_department_manager','b2b.budget.read'),
+ ('b2b_finance_manager','b2b.read'),('b2b_finance_manager','b2b.budget.read'),('b2b_finance_manager','b2b.approve'),
+ ('b2b_authorized_approver','b2b.read'),('b2b_authorized_approver','b2b.approve'),
+ ('b2b_quality_inspector','b2b.inspect'),('b2b_receiving_officer','b2b.receive'),
+ ('b2b_auditor','b2b.read'),('b2b_auditor','b2b.budget.read')
+ON CONFLICT DO NOTHING;
+
+CREATE TABLE public.b2b_role_assignments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.b2b_institutions(organization_id),
+  membership_id uuid NOT NULL REFERENCES public.organization_members(id) ON DELETE RESTRICT,
+  membership_joined_at timestamptz,
+  department_id uuid,
+  role_code text NOT NULL CHECK (role_code IN ('procurement_manager','department_manager','finance_manager','authorized_approver','quality_inspector','receiving_officer','auditor')),
+  approval_limit_minor bigint CHECK (approval_limit_minor BETWEEN 1 AND 999999999999999),
+  assigned_by uuid NOT NULL REFERENCES public.profiles(id),
+  granted_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz,
+  FOREIGN KEY (organization_id,department_id) REFERENCES public.b2b_units(organization_id,id),
+  CHECK ((role_code IN ('finance_manager','authorized_approver')) = (approval_limit_minor IS NOT NULL))
+);
+CREATE UNIQUE INDEX b2b_role_assignments_active ON public.b2b_role_assignments(organization_id,membership_id,department_id,role_code)
+  NULLS NOT DISTINCT WHERE revoked_at IS NULL;
+
+CREATE TABLE public.b2b_budgets (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.b2b_institutions(organization_id),
+  department_id uuid,
+  currency char(3) NOT NULL DEFAULT 'INR' CHECK (currency='INR'),
+  period_start date NOT NULL,
+  period_end date NOT NULL,
+  limit_minor bigint NOT NULL CHECK (limit_minor BETWEEN 1 AND 999999999999999),
+  reserved_minor bigint NOT NULL DEFAULT 0 CHECK (reserved_minor >= 0 AND reserved_minor <= limit_minor),
+  committed_minor bigint NOT NULL DEFAULT 0 CHECK (committed_minor >= 0 AND committed_minor <= reserved_minor),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (period_end > period_start),
+  UNIQUE (organization_id,id),
+  FOREIGN KEY (organization_id,department_id) REFERENCES public.b2b_units(organization_id,id)
+);
+CREATE INDEX b2b_budget_scope_period ON public.b2b_budgets(organization_id,department_id,period_start,period_end);
+
+CREATE TABLE public.b2b_approval_policies (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.b2b_institutions(organization_id),
+  department_id uuid,
+  category text,
+  minimum_minor bigint NOT NULL CHECK (minimum_minor BETWEEN 0 AND 999999999999999),
+  stages jsonb NOT NULL CHECK (jsonb_typeof(stages)='array' AND jsonb_array_length(stages) BETWEEN 1 AND 4),
+  expires_in_days integer NOT NULL CHECK (expires_in_days BETWEEN 1 AND 90),
+  retired_at timestamptz,
+  FOREIGN KEY (organization_id,department_id) REFERENCES public.b2b_units(organization_id,id)
+);
+CREATE UNIQUE INDEX b2b_active_policy_scope ON public.b2b_approval_policies(organization_id,department_id,category,minimum_minor)
+  NULLS NOT DISTINCT WHERE retired_at IS NULL;
+
+CREATE TABLE public.b2b_requisitions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.b2b_institutions(organization_id),
+  reference text NOT NULL UNIQUE DEFAULT public.generate_business_code('TP-PRQ'),
+  created_by uuid NOT NULL REFERENCES public.profiles(id),
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','pending','changes_requested','rejected','withdrawn','expired','approved','rfq_initiated')),
+  revision integer NOT NULL DEFAULT 1 CHECK (revision > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (organization_id,id)
+);
+
+CREATE TABLE public.b2b_requisition_versions (
+  organization_id uuid NOT NULL,
+  requisition_id uuid NOT NULL,
+  revision integer NOT NULL CHECK (revision > 0),
+  changed_by uuid NOT NULL REFERENCES public.profiles(id),
+  department_id uuid NOT NULL,
+  category text NOT NULL,
+  title text NOT NULL,
+  purpose text NOT NULL,
+  priority text NOT NULL CHECK (priority IN ('normal','high','urgent')),
+  estimated_minor bigint NOT NULL CHECK (estimated_minor BETWEEN 1 AND 999999999999999),
+  target_delivery date NOT NULL,
+  cost_center_id uuid,
+  project_id uuid,
+  requirements jsonb NOT NULL CHECK (jsonb_typeof(requirements)='array' AND jsonb_array_length(requirements) BETWEEN 1 AND 100),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (organization_id,requisition_id,revision),
+  FOREIGN KEY (organization_id,requisition_id) REFERENCES public.b2b_requisitions(organization_id,id),
+  FOREIGN KEY (organization_id,department_id) REFERENCES public.b2b_units(organization_id,id),
+  FOREIGN KEY (organization_id,cost_center_id) REFERENCES public.b2b_units(organization_id,id),
+  FOREIGN KEY (organization_id,project_id) REFERENCES public.b2b_units(organization_id,id)
+);
+
+CREATE TABLE public.b2b_approval_requests (
+  organization_id uuid NOT NULL,
+  requisition_id uuid NOT NULL,
+  revision integer NOT NULL,
+  policy_id uuid NOT NULL REFERENCES public.b2b_approval_policies(id),
+  submitted_by uuid NOT NULL REFERENCES public.profiles(id),
+  budget_date date NOT NULL,
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (organization_id,requisition_id,revision),
+  FOREIGN KEY (organization_id,requisition_id,revision) REFERENCES public.b2b_requisition_versions(organization_id,requisition_id,revision)
+);
+CREATE INDEX b2b_approval_expiry_idx ON public.b2b_approval_requests(expires_at,organization_id,requisition_id);
+
+CREATE TABLE public.b2b_approval_steps (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL,
+  requisition_id uuid NOT NULL,
+  revision integer NOT NULL,
+  stage integer NOT NULL CHECK (stage BETWEEN 1 AND 4),
+  required_role text NOT NULL CHECK (required_role IN ('finance_manager','authorized_approver')),
+  UNIQUE (organization_id,requisition_id,revision,stage,required_role),
+  FOREIGN KEY (organization_id,requisition_id,revision) REFERENCES public.b2b_approval_requests(organization_id,requisition_id,revision)
+);
+
+CREATE TABLE public.b2b_approval_decisions (
+  organization_id uuid NOT NULL,
+  requisition_id uuid NOT NULL,
+  revision integer NOT NULL,
+  step_id uuid PRIMARY KEY REFERENCES public.b2b_approval_steps(id),
+  decided_by uuid NOT NULL REFERENCES public.profiles(id),
+  assignment_id uuid NOT NULL REFERENCES public.b2b_role_assignments(id),
+  approval_limit_minor bigint NOT NULL,
+  decision text NOT NULL CHECK (decision IN ('approve','reject','request_changes')),
+  reason text,
+  decided_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (organization_id,requisition_id,revision,decided_by),
+  FOREIGN KEY (organization_id,requisition_id,revision) REFERENCES public.b2b_approval_requests(organization_id,requisition_id,revision)
+);
+
+CREATE TABLE public.b2b_budget_reservations (
+  organization_id uuid NOT NULL,
+  requisition_id uuid NOT NULL,
+  revision integer NOT NULL,
+  budget_id uuid NOT NULL,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  released_at timestamptz,
+  PRIMARY KEY (organization_id,requisition_id,revision,budget_id),
+  FOREIGN KEY (organization_id,budget_id) REFERENCES public.b2b_budgets(organization_id,id),
+  FOREIGN KEY (organization_id,requisition_id,revision) REFERENCES public.b2b_approval_requests(organization_id,requisition_id,revision)
+);
+
+CREATE TRIGGER b2b_requisition_version_immutable BEFORE UPDATE OR DELETE ON public.b2b_requisition_versions
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TRIGGER b2b_approval_decision_immutable BEFORE UPDATE OR DELETE ON public.b2b_approval_decisions
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TRIGGER b2b_approval_step_immutable BEFORE UPDATE OR DELETE ON public.b2b_approval_steps
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+CREATE TRIGGER b2b_approval_request_immutable BEFORE UPDATE OR DELETE ON public.b2b_approval_requests
+  FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation();
+
+CREATE FUNCTION public.b2b_actor(p_actor uuid,p_org uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT public.app_is_org_member(p_actor,p_org) AND EXISTS (
+    SELECT 1 FROM public.organizations o WHERE o.id=p_org AND o.org_type='institution' AND o.verification_status='approved'
+  )
+$$;
+
+CREATE FUNCTION public.b2b_allowed(p_actor uuid,p_org uuid,p_department uuid,p_permission text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT public.b2b_actor(p_actor,p_org) AND (
+    (p_permission <> 'b2b.approve' AND EXISTS (SELECT 1 FROM public.organizations WHERE id=p_org AND owner_user_id=p_actor)) OR
+    EXISTS (
+      SELECT 1 FROM public.organization_members m JOIN public.b2b_role_assignments a ON a.membership_id=m.id AND a.organization_id=m.organization_id
+      JOIN public.organization_permissions op ON op.member_role='b2b_'||a.role_code AND op.permission_code=p_permission
+      WHERE m.organization_id=p_org AND m.user_id=p_actor AND m.status='active' AND a.revoked_at IS NULL
+        AND a.membership_joined_at IS NOT DISTINCT FROM m.joined_at
+        AND (a.department_id IS NULL OR a.department_id=p_department)
+    )
+  )
+$$;
+
+CREATE FUNCTION public.b2b_semantic_unit(p_org uuid,p_unit uuid,p_kind text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS (SELECT 1 FROM public.b2b_units WHERE organization_id=p_org AND id=p_unit AND kind=p_kind)
+$$;
+
+CREATE FUNCTION public.b2b_configure(p_actor uuid,p_org uuid,p_action text,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE org public.organizations; scope text := 'b2b.config:'||p_org; cached jsonb; saved uuid;
+  department uuid := (p_data->>'departmentId')::uuid; member public.organization_members; stage jsonb;
+BEGIN
+  SELECT * INTO org FROM public.organizations WHERE id=p_org FOR UPDATE;
+  IF NOT FOUND OR NOT public.b2b_actor(p_actor,p_org) OR org.owner_user_id<>p_actor THEN RAISE insufficient_privilege; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('action',p_action,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF department IS NOT NULL AND NOT public.b2b_semantic_unit(p_org,department,'department') THEN
+    RAISE EXCEPTION 'Select a department in this institution.' USING ERRCODE='22023';
+  END IF;
+
+  CASE p_action
+  WHEN 'profile' THEN
+    INSERT INTO public.b2b_institutions(organization_id,buyer_type,procurement_email,finance_email,preferences)
+    VALUES(p_org,p_data->>'buyerType',p_data->>'procurementEmail',p_data->>'financeEmail',p_data->'preferences')
+    ON CONFLICT (organization_id) DO UPDATE SET buyer_type=EXCLUDED.buyer_type,procurement_email=EXCLUDED.procurement_email,
+      finance_email=EXCLUDED.finance_email,preferences=EXCLUDED.preferences,updated_at=now();
+    saved:=p_org;
+  WHEN 'unit' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.b2b_institutions WHERE organization_id=p_org) THEN
+      RAISE EXCEPTION 'Configure the institutional profile first.' USING ERRCODE='TP409';
+    END IF;
+    INSERT INTO public.b2b_units(organization_id,parent_id,kind,code,name,delivery_address)
+    VALUES(p_org,(p_data->>'parentId')::uuid,p_data->>'kind',p_data->>'code',p_data->>'name',NULLIF(p_data->'deliveryAddress','null'::jsonb))
+    RETURNING id INTO saved;
+  WHEN 'grant' THEN
+    SELECT * INTO member FROM public.organization_members WHERE organization_id=p_org AND id=(p_data->>'membershipId')::uuid AND status='active';
+    IF NOT FOUND OR (member.user_id=p_actor AND p_data->>'role' IN ('finance_manager','authorized_approver')) THEN RAISE insufficient_privilege; END IF;
+    UPDATE public.b2b_role_assignments SET revoked_at=now()
+    WHERE organization_id=p_org AND membership_id=member.id AND role_code=p_data->>'role'
+      AND department_id IS NOT DISTINCT FROM department AND revoked_at IS NULL;
+    INSERT INTO public.b2b_role_assignments(organization_id,membership_id,membership_joined_at,department_id,role_code,approval_limit_minor,assigned_by)
+    VALUES(p_org,member.id,member.joined_at,department,p_data->>'role',(p_data->>'approvalLimitMinor')::bigint,p_actor) RETURNING id INTO saved;
+  WHEN 'revoke' THEN
+    UPDATE public.b2b_role_assignments SET revoked_at=now() WHERE organization_id=p_org AND id=(p_data->>'assignmentId')::uuid
+      AND revoked_at IS NULL RETURNING id INTO saved;
+  WHEN 'budget' THEN
+    IF EXISTS (SELECT 1 FROM public.b2b_budgets WHERE organization_id=p_org AND department_id IS NOT DISTINCT FROM department
+      AND daterange(period_start,period_end,'[)') && daterange((p_data->>'startsOn')::date,(p_data->>'endsBefore')::date,'[)')) THEN
+      RAISE EXCEPTION 'Budget periods for this scope cannot overlap.' USING ERRCODE='TP409';
+    END IF;
+    INSERT INTO public.b2b_budgets(organization_id,department_id,period_start,period_end,limit_minor)
+    VALUES(p_org,department,(p_data->>'startsOn')::date,(p_data->>'endsBefore')::date,(p_data->>'limitMinor')::bigint) RETURNING id INTO saved;
+  WHEN 'policy' THEN
+    FOR stage IN SELECT value FROM jsonb_array_elements(p_data->'stages') LOOP
+      IF jsonb_typeof(stage)<>'array' OR jsonb_array_length(stage) NOT BETWEEN 1 AND 2 OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(stage) r WHERE r NOT IN ('authorized_approver','finance_manager')
+      ) OR (SELECT count(DISTINCT value) FROM jsonb_array_elements_text(stage))<>jsonb_array_length(stage) THEN
+        RAISE EXCEPTION 'Use distinct authorized approval roles per stage.' USING ERRCODE='22023';
+      END IF;
+    END LOOP;
+    UPDATE public.b2b_approval_policies SET retired_at=now() WHERE organization_id=p_org AND retired_at IS NULL
+      AND department_id IS NOT DISTINCT FROM department AND category IS NOT DISTINCT FROM p_data->>'category'
+      AND minimum_minor=(p_data->>'minimumMinor')::bigint;
+    INSERT INTO public.b2b_approval_policies(organization_id,department_id,category,minimum_minor,stages,expires_in_days)
+    VALUES(p_org,department,p_data->>'category',(p_data->>'minimumMinor')::bigint,p_data->'stages',(p_data->>'expiresInDays')::int) RETURNING id INTO saved;
+  ELSE RAISE invalid_parameter_value;
+  END CASE;
+
+  IF saved IS NULL THEN RETURN NULL; END IF;
+  PERFORM public.identity_audit(p_actor,'b2b.configuration.'||p_action,'institution',saved,p_request,jsonb_build_object('organizationId',p_org));
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved));
+END $$;
+
+-- Tenant views are filtered inside privileged RPCs. The API role cannot query their source tables.
+CREATE FUNCTION public.b2b_workspace(p_actor uuid,p_org uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT jsonb_build_object('id',o.id,'name',o.trade_name,'configured',i.organization_id IS NOT NULL,
+    'canConfigure',o.owner_user_id=p_actor,'buyerType',i.buyer_type)
+  FROM public.organizations o LEFT JOIN public.b2b_institutions i ON i.organization_id=o.id
+  WHERE o.id=p_org AND public.b2b_actor(p_actor,p_org)
+$$;
+
+CREATE FUNCTION public.b2b_units_page(p_actor uuid,p_org uuid,p_kind text,p_after uuid,p_limit integer)
+RETURNS TABLE(id uuid,kind text,code text,name text,"parentId" uuid,"deliveryAddress" jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT u.id,u.kind,u.code,u.name,u.parent_id,u.delivery_address
+  FROM public.b2b_units u WHERE u.organization_id=p_org AND public.b2b_actor(p_actor,p_org)
+  AND (p_kind IS NULL OR u.kind=p_kind) AND (p_after IS NULL OR u.id>p_after)
+  ORDER BY u.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_budget_page(p_actor uuid,p_org uuid,p_after uuid,p_limit integer)
+RETURNS TABLE(id uuid,"departmentId" uuid,currency text,"startsOn" date,"endsBefore" date,"limitMinor" text,"reservedMinor" text,"committedMinor" text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT b.id,b.department_id,b.currency::text,b.period_start,b.period_end,b.limit_minor::text,b.reserved_minor::text,b.committed_minor::text
+  FROM public.b2b_budgets b WHERE b.organization_id=p_org AND (p_after IS NULL OR b.id>p_after)
+    AND public.b2b_allowed(p_actor,p_org,b.department_id,'b2b.budget.read')
+  ORDER BY b.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_track(p_actor uuid,p_org uuid,p_id uuid,p_revision int,p_action text,p_request text,p_reason text DEFAULT NULL)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+  PERFORM public.identity_audit(p_actor,'b2b.requisition.'||p_action,'b2b_requisition',p_id,p_request,
+    jsonb_build_object('organizationId',p_org,'revision',p_revision,'reason',p_reason));
+  INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+  VALUES('b2b_requisition',p_id,'b2b.requisition.'||p_action,jsonb_build_object('organizationId',p_org,'revision',p_revision));
+END $$;
+
+CREATE FUNCTION public.b2b_requisition_save(p_actor uuid,p_org uuid,p_id uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE req public.b2b_requisitions; department uuid := (p_data->>'departmentId')::uuid; line jsonb;
+  scope text := 'b2b.requisition:'||p_org; cached jsonb;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  IF NOT public.b2b_allowed(p_actor,p_org,department,'b2b.request') THEN RAISE insufficient_privilege; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF NOT public.b2b_semantic_unit(p_org,department,'department')
+    OR (p_data->>'costCenterId' IS NOT NULL AND NOT public.b2b_semantic_unit(p_org,(p_data->>'costCenterId')::uuid,'cost_center'))
+    OR (p_data->>'projectId' IS NOT NULL AND NOT public.b2b_semantic_unit(p_org,(p_data->>'projectId')::uuid,'project'))
+    OR (p_data->>'targetDelivery')::date<(now() AT TIME ZONE 'Asia/Kolkata')::date THEN
+    RAISE EXCEPTION 'The organizational scope or delivery date is invalid.' USING ERRCODE='22023';
+  END IF;
+
+  FOR line IN SELECT value FROM jsonb_array_elements(p_data->'lines') LOOP
+    IF NOT public.b2b_semantic_unit(p_org,(line->>'locationId')::uuid,'delivery_location')
+      OR (line->>'quantity')::numeric <= 0 THEN
+      RAISE EXCEPTION 'Each line needs a positive quantity and an institutional delivery location.' USING ERRCODE='22023';
+    END IF;
+  END LOOP;
+
+  IF p_id IS NULL THEN
+    INSERT INTO public.b2b_requisitions(organization_id,created_by) VALUES(p_org,p_actor) RETURNING * INTO req;
+  ELSE
+    SELECT * INTO req FROM public.b2b_requisitions WHERE organization_id=p_org AND id=p_id AND created_by=p_actor FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF req.status NOT IN ('draft','changes_requested','rejected','expired','withdrawn') OR req.revision IS DISTINCT FROM (p_data->>'revision')::int THEN
+      RAISE EXCEPTION 'The requisition cannot be revised from this state or version.' USING ERRCODE='TP409';
+    END IF;
+    UPDATE public.b2b_requisitions SET revision=revision+1,status='draft' WHERE organization_id=p_org AND id=p_id RETURNING * INTO req;
+  END IF;
+  INSERT INTO public.b2b_requisition_versions(organization_id,requisition_id,revision,changed_by,department_id,category,title,purpose,
+    priority,estimated_minor,target_delivery,cost_center_id,project_id,requirements)
+  VALUES(p_org,req.id,req.revision,p_actor,department,p_data->>'category',p_data->>'title',p_data->>'purpose',p_data->>'priority',
+    (p_data->>'estimatedMinor')::bigint,(p_data->>'targetDelivery')::date,(p_data->>'costCenterId')::uuid,(p_data->>'projectId')::uuid,p_data->'lines');
+  PERFORM public.b2b_track(p_actor,p_org,req.id,req.revision,'draft',p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',req.id,'status','draft','revision',req.revision,'reference',req.reference));
+END $$;
+
+CREATE FUNCTION public.b2b_budget_reserve(p_org uuid,p_requisition uuid,p_revision int,p_department uuid,p_budget_date date,p_amount bigint)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE budget public.b2b_budgets; org_budget boolean := false; dept_budget boolean := false;
+BEGIN
+  FOR budget IN SELECT * FROM public.b2b_budgets b
+    WHERE b.organization_id=p_org AND (b.department_id IS NULL OR b.department_id=p_department)
+      AND b.period_start<=p_budget_date AND p_budget_date<b.period_end
+    ORDER BY b.id FOR UPDATE
+  LOOP
+    IF budget.limit_minor-budget.reserved_minor<p_amount THEN
+      RAISE EXCEPTION 'The approved amount exceeds the available budget.' USING ERRCODE='TP409';
+    END IF;
+    org_budget:=org_budget OR budget.department_id IS NULL;
+    dept_budget:=dept_budget OR budget.department_id IS NOT NULL;
+    UPDATE public.b2b_budgets SET reserved_minor=reserved_minor+p_amount WHERE organization_id=p_org AND id=budget.id;
+    INSERT INTO public.b2b_budget_reservations(organization_id,requisition_id,revision,budget_id,amount_minor)
+    VALUES(p_org,p_requisition,p_revision,budget.id,p_amount);
+  END LOOP;
+  IF NOT org_budget OR (NOT dept_budget AND EXISTS (
+    SELECT 1 FROM public.b2b_budgets WHERE organization_id=p_org AND department_id=p_department
+  )) THEN
+    RAISE EXCEPTION 'Configure an effective budget for each applicable scope.' USING ERRCODE='TP409';
+  END IF;
+END $$;
+
+CREATE FUNCTION public.b2b_budget_release(p_org uuid,p_id uuid,p_revision int)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+DECLARE budget record;
+BEGIN
+  FOR budget IN SELECT b.id,r.amount_minor FROM public.b2b_budget_reservations r
+    JOIN public.b2b_budgets b ON b.id=r.budget_id AND b.organization_id=r.organization_id
+    WHERE r.organization_id=p_org AND r.requisition_id=p_id AND r.revision=p_revision AND r.released_at IS NULL
+    ORDER BY b.id FOR UPDATE OF b
+  LOOP
+    UPDATE public.b2b_budgets SET reserved_minor=reserved_minor-budget.amount_minor WHERE organization_id=p_org AND id=budget.id;
+  END LOOP;
+  UPDATE public.b2b_budget_reservations SET released_at=now()
+    WHERE organization_id=p_org AND requisition_id=p_id AND revision=p_revision AND released_at IS NULL;
+END $$;
+
+CREATE FUNCTION public.b2b_requisition_transition(p_actor uuid,p_org uuid,p_id uuid,p_action text,p_key uuid,p_revision integer,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE req public.b2b_requisitions; version public.b2b_requisition_versions; policy public.b2b_approval_policies;
+  scope text := 'b2b.requisition:'||p_org; cached jsonb; next_status text;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT * INTO req FROM public.b2b_requisitions WHERE organization_id=p_org AND id=p_id AND created_by=p_actor FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO version FROM public.b2b_requisition_versions WHERE organization_id=p_org AND requisition_id=p_id AND revision=req.revision;
+  IF NOT public.b2b_allowed(p_actor,p_org,version.department_id,'b2b.request') THEN RAISE insufficient_privilege; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'action',p_action,'revision',p_revision));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF req.revision<>p_revision THEN RAISE EXCEPTION 'Reload the requisition before continuing.' USING ERRCODE='TP409'; END IF;
+
+  IF p_action='submit' AND req.status='draft' THEN
+    SELECT * INTO policy FROM public.b2b_approval_policies p WHERE p.organization_id=p_org AND p.retired_at IS NULL
+      AND (p.department_id IS NULL OR p.department_id=version.department_id)
+      AND (p.category IS NULL OR p.category=version.category) AND p.minimum_minor<=version.estimated_minor
+    ORDER BY (p.department_id IS NOT NULL) DESC,(p.category IS NOT NULL) DESC,p.minimum_minor DESC LIMIT 1;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Configure an applicable approval policy.' USING ERRCODE='TP409'; END IF;
+    INSERT INTO public.b2b_approval_requests(organization_id,requisition_id,revision,policy_id,submitted_by,budget_date,expires_at)
+    VALUES(p_org,p_id,p_revision,policy.id,p_actor,(now() AT TIME ZONE 'Asia/Kolkata')::date,now()+make_interval(days=>policy.expires_in_days));
+    INSERT INTO public.b2b_approval_steps(organization_id,requisition_id,revision,stage,required_role)
+    SELECT p_org,p_id,p_revision,s.ordinality::int,r.value
+    FROM jsonb_array_elements(policy.stages) WITH ORDINALITY s(value,ordinality) CROSS JOIN LATERAL jsonb_array_elements_text(s.value) r;
+    next_status:='pending';
+  ELSIF p_action='withdraw' AND req.status IN ('draft','pending','approved','changes_requested') THEN
+    PERFORM public.b2b_budget_release(p_org,p_id,p_revision);
+    next_status:='withdrawn';
+  ELSE
+    RAISE EXCEPTION 'This requisition cannot perform that transition.' USING ERRCODE='TP409';
+  END IF;
+  UPDATE public.b2b_requisitions SET status=next_status WHERE organization_id=p_org AND id=p_id;
+  PERFORM public.b2b_track(p_actor,p_org,p_id,p_revision,next_status,p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'status',next_status,'revision',p_revision));
+END $$;
+
+CREATE FUNCTION public.b2b_decide(p_actor uuid,p_org uuid,p_step uuid,p_key uuid,p_action text,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE step public.b2b_approval_steps; req public.b2b_requisitions; version public.b2b_requisition_versions;
+  approval public.b2b_approval_requests; assignment public.b2b_role_assignments;
+  scope text := 'b2b.approval:'||p_org; cached jsonb; next_status text := 'pending';
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  IF NOT public.b2b_actor(p_actor,p_org) THEN RAISE insufficient_privilege; END IF;
+  SELECT * INTO step FROM public.b2b_approval_steps WHERE organization_id=p_org AND id=p_step;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO req FROM public.b2b_requisitions WHERE organization_id=p_org AND id=step.requisition_id FOR UPDATE;
+  SELECT * INTO version FROM public.b2b_requisition_versions
+    WHERE organization_id=p_org AND requisition_id=req.id AND revision=step.revision;
+  SELECT * INTO approval FROM public.b2b_approval_requests WHERE organization_id=p_org AND requisition_id=req.id AND revision=step.revision;
+
+  IF p_actor IN (req.created_by,version.changed_by,approval.submitted_by) THEN RAISE insufficient_privilege; END IF;
+  SELECT a.* INTO assignment
+  FROM public.b2b_role_assignments a JOIN public.organization_members m ON m.id=a.membership_id AND m.organization_id=a.organization_id
+  JOIN public.organization_permissions op ON op.member_role='b2b_'||a.role_code AND op.permission_code='b2b.approve'
+  WHERE a.organization_id=p_org AND m.user_id=p_actor AND m.status='active' AND a.revoked_at IS NULL
+    AND a.membership_joined_at IS NOT DISTINCT FROM m.joined_at AND a.role_code=step.required_role
+    AND (a.department_id IS NULL OR a.department_id=version.department_id) AND a.approval_limit_minor>=version.estimated_minor
+  ORDER BY a.approval_limit_minor,a.id LIMIT 1;
+  IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('step',p_step,'action',p_action,'reason',p_reason));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF req.status<>'pending' OR req.revision<>step.revision OR approval.expires_at<=clock_timestamp()
+    OR EXISTS(SELECT 1 FROM public.b2b_approval_decisions d WHERE d.organization_id=p_org AND d.requisition_id=req.id
+      AND d.revision=req.revision AND (d.step_id=p_step OR d.decided_by=p_actor))
+    OR EXISTS(SELECT 1 FROM public.b2b_approval_steps s LEFT JOIN public.b2b_approval_decisions d ON d.step_id=s.id
+      WHERE s.organization_id=p_org AND s.requisition_id=req.id AND s.revision=req.revision AND s.stage<step.stage AND d.step_id IS NULL)
+  THEN RAISE EXCEPTION 'The approval step is expired, resolved or waiting for an earlier stage.' USING ERRCODE='TP409'; END IF;
+  IF p_action NOT IN ('approve','reject','request_changes') OR (p_action<>'approve' AND nullif(trim(p_reason),'') IS NULL) THEN
+    RAISE EXCEPTION 'A reason is required for this decision.' USING ERRCODE='22023';
+  END IF;
+
+  INSERT INTO public.b2b_approval_decisions(organization_id,requisition_id,revision,step_id,decided_by,assignment_id,approval_limit_minor,decision,reason)
+  VALUES(p_org,req.id,req.revision,step.id,p_actor,assignment.id,assignment.approval_limit_minor,p_action,p_reason);
+  IF p_action='reject' THEN next_status:='rejected';
+  ELSIF p_action='request_changes' THEN next_status:='changes_requested';
+  ELSIF NOT EXISTS (
+    SELECT 1 FROM public.b2b_approval_steps s LEFT JOIN public.b2b_approval_decisions d ON d.step_id=s.id
+    WHERE s.organization_id=p_org AND s.requisition_id=req.id AND s.revision=req.revision AND d.step_id IS NULL
+  ) THEN
+    PERFORM public.b2b_budget_reserve(p_org,req.id,req.revision,version.department_id,approval.budget_date,version.estimated_minor);
+    next_status:='approved';
+  END IF;
+
+  UPDATE public.b2b_requisitions SET status=next_status WHERE organization_id=p_org AND id=req.id;
+  PERFORM public.b2b_track(p_actor,p_org,req.id,req.revision,
+    CASE WHEN next_status='pending' THEN 'step_approved' ELSE next_status END,p_request,p_reason);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',req.id,'status',next_status,'revision',req.revision));
+END $$;
+
+CREATE FUNCTION public.b2b_requisition_list(p_actor uuid,p_org uuid,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,reference text,status text,revision int,title text,"departmentId" uuid,"estimatedMinor" text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT r.id,r.reference,CASE WHEN r.status='pending' AND a.expires_at<=now() THEN 'expired' ELSE r.status END,
+    r.revision,v.title,v.department_id,v.estimated_minor::text
+  FROM public.b2b_requisitions r JOIN public.b2b_requisition_versions v
+    ON (v.organization_id,v.requisition_id,v.revision)=(r.organization_id,r.id,r.revision)
+  LEFT JOIN public.b2b_approval_requests a ON (a.organization_id,a.requisition_id,a.revision)=(r.organization_id,r.id,r.revision)
+  WHERE r.organization_id=p_org AND (p_after IS NULL OR r.id>p_after)
+    AND public.b2b_allowed(p_actor,p_org,v.department_id,'b2b.read')
+  ORDER BY r.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_requisition_get(p_actor uuid,p_org uuid,p_id uuid,p_revision int)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT jsonb_build_object('id',r.id,'reference',r.reference,'revision',r.revision,
+    'status',CASE WHEN r.status='pending' AND current_approval.expires_at<=now() THEN 'expired' ELSE r.status END,
+    'version',to_jsonb(v)-'organization_id'-'requisition_id'-'estimated_minor'||jsonb_build_object('estimatedMinor',v.estimated_minor::text),
+    'steps',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',s.id,'stage',s.stage,'role',s.required_role,
+      'decision',d.decision,'decidedAt',d.decided_at,'reason',d.reason) ORDER BY s.stage,s.required_role)
+      FROM public.b2b_approval_steps s LEFT JOIN public.b2b_approval_decisions d ON d.step_id=s.id
+      WHERE s.organization_id=p_org AND s.requisition_id=r.id AND s.revision=v.revision),'[]'::jsonb))
+  FROM public.b2b_requisitions r JOIN public.b2b_requisition_versions current_version
+    ON (current_version.organization_id,current_version.requisition_id,current_version.revision)=(r.organization_id,r.id,r.revision)
+  JOIN public.b2b_requisition_versions v ON (v.organization_id,v.requisition_id,v.revision)=(r.organization_id,r.id,coalesce(p_revision,r.revision))
+  LEFT JOIN public.b2b_approval_requests current_approval
+    ON (current_approval.organization_id,current_approval.requisition_id,current_approval.revision)=(r.organization_id,r.id,r.revision)
+  WHERE r.organization_id=p_org AND r.id=p_id
+    AND public.b2b_allowed(p_actor,p_org,current_version.department_id,'b2b.read')
+    AND public.b2b_allowed(p_actor,p_org,v.department_id,'b2b.read')
+$$;
+
+CREATE FUNCTION public.b2b_expire_approvals() RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE item record; expired int:=0;
+BEGIN
+  FOR item IN SELECT r.organization_id,r.id,r.revision FROM public.b2b_approval_requests a JOIN public.b2b_requisitions r
+    ON (r.organization_id,r.id,r.revision)=(a.organization_id,a.requisition_id,a.revision)
+    WHERE r.status='pending' AND a.expires_at<=now()
+    ORDER BY a.expires_at,r.id LIMIT 100 FOR UPDATE OF r SKIP LOCKED
+  LOOP
+    UPDATE public.b2b_requisitions SET status='expired' WHERE organization_id=item.organization_id AND id=item.id;
+    PERFORM public.b2b_track(NULL,item.organization_id,item.id,item.revision,'expired',NULL);
+    expired:=expired+1;
+  END LOOP;
+  RETURN expired;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['b2b_institutions','b2b_units','b2b_role_assignments','b2b_budgets','b2b_approval_policies',
+    'b2b_requisitions','b2b_requisition_versions','b2b_approval_steps','b2b_approval_requests','b2b_approval_decisions','b2b_budget_reservations',
+    'institutional_requests','institutional_quotes','institutional_quote_items']
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',t);
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC,anon,authenticated',t);
+  END LOOP;
+END $$;
+
+REVOKE ALL ON FUNCTION public.b2b_actor(uuid,uuid),public.b2b_allowed(uuid,uuid,uuid,text),public.b2b_semantic_unit(uuid,uuid,text),
+  public.b2b_track(uuid,uuid,uuid,int,text,text,text),public.b2b_budget_reserve(uuid,uuid,int,uuid,date,bigint),public.b2b_budget_release(uuid,uuid,int),
+  public.b2b_configure(uuid,uuid,text,uuid,jsonb,text),public.b2b_workspace(uuid,uuid),public.b2b_units_page(uuid,uuid,text,uuid,int),
+  public.b2b_budget_page(uuid,uuid,uuid,int),public.b2b_requisition_save(uuid,uuid,uuid,uuid,jsonb,text),
+  public.b2b_requisition_transition(uuid,uuid,uuid,text,uuid,int,text),public.b2b_decide(uuid,uuid,uuid,uuid,text,text,text),
+  public.b2b_requisition_list(uuid,uuid,uuid,int),public.b2b_requisition_get(uuid,uuid,uuid,int),public.b2b_expire_approvals()
+FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+    GRANT EXECUTE ON FUNCTION public.b2b_configure(uuid,uuid,text,uuid,jsonb,text),public.b2b_workspace(uuid,uuid),
+      public.b2b_units_page(uuid,uuid,text,uuid,int),public.b2b_budget_page(uuid,uuid,uuid,int),
+      public.b2b_requisition_save(uuid,uuid,uuid,uuid,jsonb,text),public.b2b_requisition_transition(uuid,uuid,uuid,text,uuid,int,text),
+      public.b2b_decide(uuid,uuid,uuid,uuid,text,text,text),public.b2b_requisition_list(uuid,uuid,uuid,int),
+      public.b2b_requisition_get(uuid,uuid,uuid,int) TO tailorpath_api;
+  END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+    GRANT EXECUTE ON FUNCTION public.b2b_expire_approvals() TO tailorpath_worker;
+  END IF;
+END $$;
+-- <<< END MIGRATION: 0060_b2b_procurement_foundation.sql
+
+-- >>> BEGIN MIGRATION: 0061_b2b_sourcing.sql
+-- Promote the legacy institutional headers. Existing rows remain historical until reviewed.
+ALTER TABLE public.institutional_requests
+  ALTER COLUMN institution_type DROP NOT NULL, ALTER COLUMN size_breakdown DROP NOT NULL,
+  ALTER COLUMN total_quantity DROP NOT NULL, ALTER COLUMN delivery_pin_code DROP NOT NULL,
+  DROP CONSTRAINT institutional_requests_status_check,
+  ADD COLUMN requisition_id uuid,
+  ADD COLUMN requisition_revision int,
+  ADD COLUMN visibility text CHECK (visibility IN ('open','restricted','direct')),
+  ADD COLUMN current_version int,
+  ADD COLUMN quote_deadline timestamptz,
+  ADD COLUMN accepted_minor bigint NOT NULL DEFAULT 0 CHECK (accepted_minor >= 0),
+  ADD CONSTRAINT b2b_rfq_requisition UNIQUE (organization_id,requisition_id,requisition_revision),
+  ADD CONSTRAINT b2b_rfq_organization_key UNIQUE (organization_id,id),
+  ADD FOREIGN KEY (organization_id,requisition_id,requisition_revision)
+    REFERENCES public.b2b_requisition_versions(organization_id,requisition_id,revision),
+  ADD CHECK (
+    (requisition_id IS NULL AND current_version IS NULL AND visibility IS NULL AND quote_deadline IS NULL
+      AND institution_type IS NOT NULL AND size_breakdown IS NOT NULL AND total_quantity IS NOT NULL AND delivery_pin_code IS NOT NULL
+      AND status IN ('draft','open','shortlisted','awarded','in_fulfillment','completed','cancelled')) OR
+    (requisition_id IS NOT NULL AND requisition_revision IS NOT NULL AND current_version>0 AND current_version IS NOT NULL
+      AND visibility IS NOT NULL AND quote_deadline IS NOT NULL
+      AND status IN ('draft','receiving','evaluation','partially_awarded','awarded','cancelled'))
+  );
+CREATE INDEX b2b_rfq_buyer_page ON public.institutional_requests(organization_id,id) WHERE requisition_id IS NOT NULL;
+CREATE INDEX b2b_rfq_deadline ON public.institutional_requests(quote_deadline,id) WHERE status='receiving' AND requisition_id IS NOT NULL;
+
+CREATE TABLE public.b2b_rfq_versions (
+  buyer_org uuid NOT NULL,
+  rfq_id uuid NOT NULL,
+  version int NOT NULL CHECK (version>0),
+  lines jsonb NOT NULL CHECK (jsonb_typeof(lines)='array' AND jsonb_array_length(lines) BETWEEN 1 AND 100),
+  commercial_terms text NOT NULL,
+  quote_deadline timestamptz NOT NULL,
+  reason text,
+  created_by uuid NOT NULL REFERENCES public.profiles(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (buyer_org,rfq_id,version),
+  FOREIGN KEY (buyer_org,rfq_id) REFERENCES public.institutional_requests(organization_id,id)
+);
+
+CREATE TABLE public.b2b_rfq_invitations (
+  buyer_org uuid NOT NULL,
+  rfq_id uuid NOT NULL,
+  supplier_org uuid NOT NULL REFERENCES public.organizations(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (buyer_org,rfq_id,supplier_org),
+  FOREIGN KEY (buyer_org,rfq_id) REFERENCES public.institutional_requests(organization_id,id),
+  CHECK (buyer_org<>supplier_org)
+);
+CREATE INDEX b2b_rfq_invited_supplier ON public.b2b_rfq_invitations(supplier_org,rfq_id);
+
+ALTER TABLE public.institutional_quotes
+  ADD COLUMN current_version int CHECK (current_version>0),
+  ADD CONSTRAINT b2b_quote_supplier_key UNIQUE (rfq_id,id,bidder_organization_id);
+
+CREATE TABLE public.b2b_quote_versions (
+  quote_id uuid NOT NULL,
+  version int NOT NULL CHECK (version>0),
+  buyer_org uuid NOT NULL,
+  rfq_id uuid NOT NULL,
+  rfq_version int NOT NULL,
+  supplier_org uuid NOT NULL,
+  submitted_by uuid NOT NULL REFERENCES public.profiles(id),
+  valid_until timestamptz NOT NULL,
+  lead_days int NOT NULL CHECK (lead_days BETWEEN 1 AND 365),
+  payment_terms text NOT NULL,
+  deviations text,
+  subtotal_minor bigint NOT NULL CHECK (subtotal_minor>0),
+  tax_minor bigint NOT NULL CHECK (tax_minor>=0),
+  total_minor bigint NOT NULL CHECK (total_minor=subtotal_minor+tax_minor),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (quote_id,version),
+  FOREIGN KEY (rfq_id,quote_id,supplier_org) REFERENCES public.institutional_quotes(rfq_id,id,bidder_organization_id),
+  FOREIGN KEY (buyer_org,rfq_id,rfq_version) REFERENCES public.b2b_rfq_versions(buyer_org,rfq_id,version)
+);
+
+CREATE TABLE public.b2b_quote_lines (
+  quote_id uuid NOT NULL,
+  version int NOT NULL,
+  line_no int NOT NULL CHECK (line_no BETWEEN 1 AND 100),
+  quantity numeric(12,3) NOT NULL CHECK (quantity>0),
+  unit_minor bigint NOT NULL CHECK (unit_minor BETWEEN 1 AND 999999999999),
+  tax_bps int NOT NULL CHECK (tax_bps BETWEEN 0 AND 10000),
+  subtotal_minor bigint NOT NULL CHECK (subtotal_minor>0),
+  tax_minor bigint NOT NULL CHECK (tax_minor>=0),
+  PRIMARY KEY (quote_id,version,line_no),
+  FOREIGN KEY (quote_id,version) REFERENCES public.b2b_quote_versions(quote_id,version)
+);
+
+CREATE TABLE public.b2b_rfq_awards (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  buyer_org uuid NOT NULL,
+  rfq_id uuid NOT NULL,
+  rfq_version int NOT NULL,
+  quote_id uuid NOT NULL,
+  quote_version int NOT NULL,
+  supplier_org uuid NOT NULL,
+  awarded_by uuid NOT NULL REFERENCES public.profiles(id),
+  subtotal_minor bigint NOT NULL CHECK (subtotal_minor>0),
+  tax_minor bigint NOT NULL CHECK (tax_minor>=0),
+  total_minor bigint NOT NULL CHECK (total_minor=subtotal_minor+tax_minor),
+  reason text NOT NULL CHECK (char_length(trim(reason)) BETWEEN 3 AND 480),
+  accepted_deviations boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (buyer_org,rfq_id,rfq_version) REFERENCES public.b2b_rfq_versions(buyer_org,rfq_id,version),
+  FOREIGN KEY (rfq_id,quote_id,supplier_org) REFERENCES public.institutional_quotes(rfq_id,id,bidder_organization_id),
+  FOREIGN KEY (quote_id,quote_version) REFERENCES public.b2b_quote_versions(quote_id,version)
+);
+CREATE INDEX b2b_awards_by_rfq ON public.b2b_rfq_awards(buyer_org,rfq_id,id);
+
+CREATE TABLE public.b2b_rfq_award_lines (
+  award_id uuid NOT NULL REFERENCES public.b2b_rfq_awards(id),
+  line_no int NOT NULL CHECK (line_no BETWEEN 1 AND 100),
+  quantity numeric(12,3) NOT NULL CHECK (quantity>0),
+  sizes jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(sizes)='object'),
+  subtotal_minor bigint NOT NULL CHECK (subtotal_minor>0),
+  tax_minor bigint NOT NULL CHECK (tax_minor>=0),
+  PRIMARY KEY (award_id,line_no)
+);
+
+CREATE TABLE public.b2b_rfq_messages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  buyer_org uuid NOT NULL,
+  rfq_id uuid NOT NULL,
+  rfq_version int NOT NULL,
+  supplier_org uuid NOT NULL REFERENCES public.organizations(id),
+  author_id uuid NOT NULL REFERENCES public.profiles(id),
+  sent_by_buyer boolean NOT NULL,
+  body text NOT NULL CHECK (char_length(trim(body)) BETWEEN 1 AND 2000),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (buyer_org,rfq_id,rfq_version) REFERENCES public.b2b_rfq_versions(buyer_org,rfq_id,version)
+);
+CREATE INDEX b2b_rfq_message_thread ON public.b2b_rfq_messages(buyer_org,rfq_id,supplier_org,id);
+
+CREATE FUNCTION public.b2b_supplier_eligible(p_org uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS (SELECT 1 FROM public.organizations o WHERE o.id=p_org AND o.is_active AND o.verification_status='approved'
+    AND (
+      EXISTS(SELECT 1 FROM public.vendors v WHERE v.organization_id=o.id AND v.is_active AND v.verification_status='approved') OR
+      (o.org_type IN ('tailor_business','boutique') AND EXISTS(SELECT 1 FROM public.tailor_businesses b WHERE b.organization_id=o.id))
+    ))
+$$;
+CREATE FUNCTION public.b2b_supplier_actor(p_actor uuid,p_org uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT public.b2b_supplier_eligible(p_org) AND (
+    public.identity_org_permission(p_actor,p_org,'marketplace.offers') OR public.identity_org_permission(p_actor,p_org,'studio.orders')
+  )
+$$;
+
+CREATE FUNCTION public.b2b_buyer_sourcing(p_actor uuid,p_org uuid,p_rfq uuid,p_permission text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.institutional_requests r JOIN public.b2b_requisition_versions v
+      ON (v.organization_id,v.requisition_id,v.revision)=(r.organization_id,r.requisition_id,r.requisition_revision)
+    WHERE r.id=p_rfq AND r.organization_id=p_org AND public.b2b_allowed(p_actor,p_org,v.department_id,p_permission)
+  )
+$$;
+
+CREATE FUNCTION public.b2b_supplier_can_bid(p_supplier uuid,p_buyer uuid,p_rfq uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT p_supplier<>p_buyer AND EXISTS (
+    SELECT 1 FROM public.institutional_requests r JOIN public.organizations o ON o.id=r.organization_id
+    WHERE r.id=p_rfq AND r.organization_id=p_buyer AND o.verification_status='approved' AND o.is_active
+      AND (r.visibility='open' OR EXISTS (
+        SELECT 1 FROM public.b2b_rfq_invitations i WHERE i.buyer_org=p_buyer AND i.rfq_id=p_rfq AND i.supplier_org=p_supplier
+      ))
+  )
+$$;
+
+CREATE FUNCTION public.b2b_rfq_track(p_actor uuid,p_org uuid,p_rfq uuid,p_version int,p_action text,p_request text)
+RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+  PERFORM public.identity_audit(p_actor,'b2b.rfq.'||p_action,'institutional_request',p_rfq,p_request,
+    jsonb_build_object('organizationId',p_org,'version',p_version));
+  INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+  VALUES('institutional_request',p_rfq,'b2b.rfq.'||p_action,jsonb_build_object('organizationId',p_org,'version',p_version));
+END $$;
+
+CREATE FUNCTION public.b2b_rfq_create(p_actor uuid,p_org uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE req public.b2b_requisitions; v public.b2b_requisition_versions; rfq public.institutional_requests;
+  deadline timestamptz := (p_data->>'quoteDeadline')::timestamptz; cached jsonb; supplier uuid;
+  scope text := 'b2b.rfq:'||p_org; suppliers uuid[];
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT * INTO req FROM public.b2b_requisitions WHERE organization_id=p_org AND id=(p_data->>'requisitionId')::uuid FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO v FROM public.b2b_requisition_versions WHERE organization_id=p_org AND requisition_id=req.id AND revision=req.revision;
+  IF NOT public.b2b_allowed(p_actor,p_org,v.department_id,'b2b.source') THEN RAISE insufficient_privilege; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,p_data);
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF req.status<>'approved' OR req.revision<>(p_data->>'requisitionRevision')::int
+    OR NOT EXISTS(SELECT 1 FROM public.b2b_budget_reservations r WHERE r.organization_id=p_org AND r.requisition_id=req.id
+      AND r.revision=req.revision AND r.released_at IS NULL)
+  THEN RAISE EXCEPTION 'Select the approved requisition revision with an active reservation.' USING ERRCODE='TP409'; END IF;
+  IF deadline<=clock_timestamp() OR (deadline AT TIME ZONE 'Asia/Kolkata')::date>v.target_delivery THEN
+    RAISE EXCEPTION 'Use a future quote deadline before the delivery date.' USING ERRCODE='22023';
+  END IF;
+
+  SELECT COALESCE(array_agg(DISTINCT value::uuid),'{}') INTO suppliers FROM jsonb_array_elements_text(p_data->'supplierIds');
+  IF (p_data->>'visibility'='direct' AND cardinality(suppliers)<>1)
+    OR (p_data->>'visibility'='restricted' AND cardinality(suppliers)=0)
+    OR (p_data->>'visibility'='open' AND cardinality(suppliers)<>0)
+  THEN RAISE EXCEPTION 'The supplier list must match RFQ visibility.' USING ERRCODE='22023'; END IF;
+  FOREACH supplier IN ARRAY suppliers LOOP
+    IF supplier=p_org OR NOT public.b2b_supplier_eligible(supplier) THEN
+      RAISE EXCEPTION 'An invited supplier is ineligible.' USING ERRCODE='22023';
+    END IF;
+  END LOOP;
+
+  INSERT INTO public.institutional_requests(organization_id,created_by,title,requirements_summary,target_delivery_date,
+    status,requisition_id,requisition_revision,visibility,current_version,quote_deadline)
+  VALUES(p_org,p_actor,v.title,v.purpose,v.target_delivery,'draft',req.id,req.revision,p_data->>'visibility',1,deadline)
+  RETURNING * INTO rfq;
+  INSERT INTO public.b2b_rfq_versions(buyer_org,rfq_id,version,lines,commercial_terms,quote_deadline,created_by)
+  SELECT p_org,rfq.id,1,jsonb_agg((line.value-'locationId')||jsonb_build_object(
+    'lineNo',line.ordinality,'deliveryCity',u.delivery_address->>'city','deliveryPin',u.delivery_address->>'pinCode') ORDER BY line.ordinality),
+    p_data->>'commercialTerms',deadline,p_actor
+  FROM jsonb_array_elements(v.requirements) WITH ORDINALITY line(value,ordinality)
+  JOIN public.b2b_units u ON u.organization_id=p_org AND u.id=(line.value->>'locationId')::uuid;
+  INSERT INTO public.b2b_rfq_invitations(buyer_org,rfq_id,supplier_org) SELECT p_org,rfq.id,unnest(suppliers);
+  UPDATE public.b2b_requisitions SET status='rfq_initiated' WHERE organization_id=p_org AND id=req.id;
+  PERFORM public.b2b_rfq_track(p_actor,p_org,rfq.id,1,'draft',p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',rfq.id,'version',1,'status',rfq.status,'reference',rfq.rfq_number));
+END $$;
+
+CREATE FUNCTION public.b2b_rfq_change(p_actor uuid,p_org uuid,p_rfq uuid,p_action text,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rfq public.institutional_requests; cached jsonb; version public.b2b_rfq_versions; next_status text;
+  next_version int; deadline timestamptz; scope text := 'b2b.rfq:'||p_org;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  IF NOT public.b2b_buyer_sourcing(p_actor,p_org,p_rfq,'b2b.source') THEN RETURN NULL; END IF;
+  SELECT * INTO rfq FROM public.institutional_requests WHERE organization_id=p_org AND id=p_rfq FOR UPDATE;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_rfq,'action',p_action,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF (p_data->>'version')::int<>rfq.current_version THEN RAISE EXCEPTION 'Refresh the RFQ version.' USING ERRCODE='TP409'; END IF;
+  next_version:=rfq.current_version;
+  deadline:=rfq.quote_deadline;
+  IF p_action='publish' AND rfq.status='draft' AND deadline>clock_timestamp() THEN
+    next_status:='receiving';
+  ELSIF p_action='amend' AND rfq.status IN ('draft','receiving','evaluation') THEN
+    SELECT * INTO version FROM public.b2b_rfq_versions WHERE buyer_org=p_org AND rfq_id=p_rfq AND b2b_rfq_versions.version=rfq.current_version;
+    deadline:=(p_data->>'quoteDeadline')::timestamptz;
+    IF deadline<=clock_timestamp() OR (deadline AT TIME ZONE 'Asia/Kolkata')::date>rfq.target_delivery_date
+      OR EXISTS (SELECT 1 FROM jsonb_array_elements(p_data->'specifications') s WHERE (s->>'lineNo')::int>jsonb_array_length(version.lines))
+    THEN RAISE EXCEPTION 'The amendment deadline or line reference is invalid.' USING ERRCODE='22023'; END IF;
+    next_version:=rfq.current_version+1;
+    next_status:=CASE WHEN rfq.status='draft' THEN 'draft' ELSE 'receiving' END;
+    INSERT INTO public.b2b_rfq_versions(buyer_org,rfq_id,version,lines,commercial_terms,quote_deadline,reason,created_by)
+    SELECT p_org,p_rfq,next_version,jsonb_agg(CASE WHEN s IS NULL THEN item.value
+      ELSE item.value||jsonb_build_object('specification',s->>'specification') END ORDER BY item.ordinality),
+      version.commercial_terms,deadline,p_data->>'reason',p_actor
+    FROM jsonb_array_elements(version.lines) WITH ORDINALITY item(value,ordinality)
+    LEFT JOIN LATERAL (
+      SELECT spec FROM jsonb_array_elements(p_data->'specifications') spec WHERE (spec->>'lineNo')::int=item.ordinality
+    ) spec(s) ON true;
+  ELSIF p_action='cancel' AND rfq.status IN ('draft','receiving','evaluation') AND rfq.accepted_minor=0 THEN
+    PERFORM public.b2b_budget_release(p_org,rfq.requisition_id,rfq.requisition_revision);
+    UPDATE public.b2b_requisitions SET status='withdrawn' WHERE organization_id=p_org AND id=rfq.requisition_id;
+    PERFORM public.b2b_track(p_actor,p_org,rfq.requisition_id,rfq.requisition_revision,'withdrawn',p_request,p_data->>'reason');
+    next_status:='cancelled';
+  ELSE
+    RAISE EXCEPTION 'The RFQ cannot perform that transition.' USING ERRCODE='TP409';
+  END IF;
+  UPDATE public.institutional_requests SET status=next_status,current_version=next_version,quote_deadline=deadline
+    WHERE organization_id=p_org AND id=p_rfq;
+  IF next_status='receiving' THEN
+    INSERT INTO public.notifications(user_id,category,title,body)
+    SELECT DISTINCT o.owner_user_id,'partner',CASE WHEN p_action='amend' THEN 'RFQ specifications revised' ELSE 'Institutional RFQ invitation' END,
+      rfq.rfq_number FROM public.organizations o
+    WHERE o.is_active AND (EXISTS(SELECT 1 FROM public.b2b_rfq_invitations i WHERE i.buyer_org=p_org AND i.rfq_id=p_rfq AND i.supplier_org=o.id)
+      OR (p_action='amend' AND EXISTS(SELECT 1 FROM public.institutional_quotes q WHERE q.rfq_id=p_rfq AND q.bidder_organization_id=o.id)));
+  END IF;
+  PERFORM public.b2b_rfq_track(p_actor,p_org,p_rfq,next_version,p_action,p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_rfq,'version',next_version,'status',next_status));
+END $$;
+
+CREATE FUNCTION public.b2b_quote_submit(p_actor uuid,p_supplier uuid,p_rfq uuid,p_quote uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rfq public.institutional_requests; bid public.institutional_quotes; version public.b2b_rfq_versions; scope text:='b2b.quote:'||p_supplier;
+  cached jsonb; entry jsonb; requirement jsonb; priced jsonb:='[]'; line_num int; qty numeric; unit_price bigint; tax_bps int;
+  base numeric; tax bigint; subtotal bigint:=0; taxes bigint:=0; next_version int; expires timestamptz:=(p_data->>'validUntil')::timestamptz;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_supplier FOR SHARE;
+  IF NOT public.b2b_supplier_actor(p_actor,p_supplier) THEN RAISE insufficient_privilege; END IF;
+  IF p_quote IS NOT NULL THEN
+    SELECT q.rfq_id INTO p_rfq FROM public.institutional_quotes q WHERE q.id=p_quote AND q.bidder_organization_id=p_supplier AND q.current_version IS NOT NULL;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+  END IF;
+  SELECT * INTO rfq FROM public.institutional_requests WHERE id=p_rfq AND requisition_id IS NOT NULL FOR UPDATE;
+  IF NOT FOUND OR NOT public.b2b_supplier_can_bid(p_supplier,rfq.organization_id,p_rfq) OR rfq.status='draft' THEN RETURN NULL; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('rfqId',p_rfq,'quoteId',p_quote,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF rfq.status<>'receiving' OR rfq.quote_deadline<=clock_timestamp() OR rfq.current_version<>(p_data->>'rfqVersion')::int THEN
+    RAISE EXCEPTION 'Quote against the current RFQ version before the deadline.' USING ERRCODE='TP409';
+  END IF;
+  IF expires<=rfq.quote_deadline THEN RAISE EXCEPTION 'A quote must stay valid beyond the deadline.' USING ERRCODE='22023'; END IF;
+  SELECT * INTO bid FROM public.institutional_quotes WHERE rfq_id=p_rfq AND bidder_organization_id=p_supplier;
+  IF (bid.id IS NOT NULL AND (p_quote IS DISTINCT FROM bid.id OR bid.current_version IS DISTINCT FROM (p_data->>'quoteVersion')::int))
+    OR (bid.id IS NULL AND p_quote IS NOT NULL) THEN
+    RAISE EXCEPTION 'Reload your quotation before revising it.' USING ERRCODE='TP409';
+  END IF;
+  next_version:=COALESCE(bid.current_version+1,1);
+  SELECT * INTO version FROM public.b2b_rfq_versions WHERE buyer_org=rfq.organization_id AND rfq_id=p_rfq AND b2b_rfq_versions.version=rfq.current_version;
+
+  FOR entry IN SELECT value FROM jsonb_array_elements(p_data->'lines') LOOP
+    line_num:=(entry->>'lineNo')::int;
+    qty:=(entry->>'quantity')::numeric;
+    unit_price:=(entry->>'unitMinor')::bigint;
+    tax_bps:=(entry->>'taxBps')::int;
+    requirement:=version.lines->(line_num-1);
+    base:=round(qty*unit_price);
+    IF requirement IS NULL OR qty<=0 OR qty>(requirement->>'quantity')::numeric OR base NOT BETWEEN 1 AND 999999999999999
+      OR (requirement->>'unit'='piece' AND trunc(qty)<>qty) THEN
+      RAISE EXCEPTION 'A quoted line exceeds its approved quantity or has an invalid price.' USING ERRCODE='22023';
+    END IF;
+    tax:=round(base*tax_bps/10000)::bigint;
+    subtotal:=subtotal+base::bigint;
+    taxes:=taxes+tax;
+    priced:=priced||jsonb_build_array(jsonb_build_object('line',line_num,'qty',qty,'unit',unit_price,'rate',tax_bps,'base',base,'tax',tax));
+  END LOOP;
+
+  IF bid.id IS NULL THEN
+    INSERT INTO public.institutional_quotes(rfq_id,bidder_organization_id,submitted_by,valid_until,subtotal_minor,tax_minor,total_minor,current_version)
+    VALUES(p_rfq,p_supplier,p_actor,(expires AT TIME ZONE 'Asia/Kolkata')::date,subtotal,taxes,subtotal+taxes,next_version) RETURNING * INTO bid;
+  ELSE
+    UPDATE public.institutional_quotes SET valid_until=(expires AT TIME ZONE 'Asia/Kolkata')::date,
+      subtotal_minor=subtotal,tax_minor=taxes,total_minor=subtotal+taxes,current_version=next_version,status='submitted'
+    WHERE id=bid.id AND rfq_id=p_rfq AND bidder_organization_id=p_supplier;
+  END IF;
+  INSERT INTO public.b2b_quote_versions(quote_id,version,buyer_org,rfq_id,rfq_version,supplier_org,submitted_by,valid_until,
+    lead_days,payment_terms,deviations,subtotal_minor,tax_minor,total_minor)
+  VALUES(bid.id,next_version,rfq.organization_id,p_rfq,rfq.current_version,p_supplier,p_actor,expires,
+    (p_data->>'leadDays')::int,p_data->>'paymentTerms',p_data->>'deviations',subtotal,taxes,subtotal+taxes);
+  INSERT INTO public.b2b_quote_lines(quote_id,version,line_no,quantity,unit_minor,tax_bps,subtotal_minor,tax_minor)
+  SELECT bid.id,next_version,x.line,x.qty,x.unit,x.rate,x.base,x.tax
+    FROM jsonb_to_recordset(priced) x(line int,qty numeric,unit bigint,rate int,base bigint,tax bigint);
+
+  PERFORM public.identity_audit(p_actor,'b2b.quotation.submitted','institutional_quote',bid.id,p_request,
+    jsonb_build_object('revision',next_version,'rfqVersion',rfq.current_version));
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',bid.id,'version',next_version,'totalMinor',(subtotal+taxes)::text));
+END $$;
+
+CREATE FUNCTION public.b2b_rfq_page(p_actor uuid,p_org uuid,p_supplier boolean,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,reference text,title text,version int,status text,visibility text,"quoteDeadline" timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT r.id,r.rfq_number,r.title,r.current_version,
+    CASE WHEN r.status='receiving' AND r.quote_deadline<=now() THEN 'evaluation' ELSE r.status END,r.visibility,r.quote_deadline
+  FROM public.institutional_requests r
+  WHERE r.requisition_id IS NOT NULL AND (p_after IS NULL OR r.id>p_after)
+    AND (CASE WHEN p_supplier THEN public.b2b_supplier_actor(p_actor,p_org)
+      AND r.status='receiving' AND r.quote_deadline>now() AND public.b2b_supplier_can_bid(p_org,r.organization_id,r.id)
+      ELSE r.organization_id=p_org AND public.b2b_buyer_sourcing(p_actor,p_org,r.id,'b2b.read') END)
+  ORDER BY r.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_rfq_get(p_actor uuid,p_org uuid,p_rfq uuid,p_version int,p_supplier boolean)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT jsonb_build_object('id',r.id,'reference',r.rfq_number,'title',r.title,'visibility',r.visibility,
+    'status',CASE WHEN r.status='receiving' AND r.quote_deadline<=now() THEN 'evaluation' ELSE r.status END,
+    'currentVersion',r.current_version,'version',v.version,'quoteDeadline',v.quote_deadline,
+    'commercialTerms',v.commercial_terms,'lines',v.lines,'revisionReason',v.reason,'targetDelivery',r.target_delivery_date)
+  FROM public.institutional_requests r JOIN public.b2b_rfq_versions v ON (v.buyer_org,v.rfq_id,v.version)=(r.organization_id,r.id,coalesce(p_version,r.current_version))
+  WHERE r.id=p_rfq AND (CASE WHEN p_supplier THEN r.status NOT IN ('draft','cancelled') AND public.b2b_supplier_actor(p_actor,p_org)
+    AND public.b2b_supplier_can_bid(p_org,r.organization_id,p_rfq)
+    ELSE r.organization_id=p_org AND public.b2b_buyer_sourcing(p_actor,p_org,r.id,'b2b.read') END)
+$$;
+
+CREATE FUNCTION public.b2b_quote_data(p_id uuid,p_version int) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT jsonb_build_object('id',v.quote_id,'version',v.version,'rfqId',v.rfq_id,'rfqVersion',v.rfq_version,'supplierId',v.supplier_org,
+    'leadDays',v.lead_days,'paymentTerms',v.payment_terms,'deviations',v.deviations,'validUntil',v.valid_until,
+    'subtotalMinor',v.subtotal_minor::text,'taxMinor',v.tax_minor::text,'totalMinor',v.total_minor::text,'currency','INR',
+    'lines',(SELECT jsonb_agg(jsonb_build_object('lineNo',l.line_no,'quantity',l.quantity::text,'unitMinor',l.unit_minor::text,
+      'taxBps',l.tax_bps,'subtotalMinor',l.subtotal_minor::text,'taxMinor',l.tax_minor::text) ORDER BY l.line_no)
+      FROM public.b2b_quote_lines l WHERE l.quote_id=v.quote_id AND l.version=v.version))
+  FROM public.b2b_quote_versions v WHERE v.quote_id=p_id AND v.version=p_version
+$$;
+
+CREATE FUNCTION public.b2b_quote_read(p_actor uuid,p_org uuid,p_id uuid,p_version int)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT public.b2b_quote_data(q.id,coalesce(p_version,q.current_version))
+  FROM public.institutional_quotes q WHERE q.id=p_id AND q.bidder_organization_id=p_org AND q.current_version IS NOT NULL
+    AND public.b2b_supplier_actor(p_actor,p_org)
+$$;
+
+CREATE FUNCTION public.b2b_quote_for_rfq(p_actor uuid,p_org uuid,p_rfq uuid)
+RETURNS jsonb LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT public.b2b_quote_data(q.id,q.current_version)
+  FROM public.institutional_quotes q WHERE q.rfq_id=p_rfq AND q.bidder_organization_id=p_org AND q.current_version IS NOT NULL
+    AND public.b2b_supplier_actor(p_actor,p_org)
+$$;
+
+CREATE FUNCTION public.b2b_quote_comparison(p_actor uuid,p_org uuid,p_rfq uuid,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,quotation jsonb,"supplierName" text,eligible boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT q.id,public.b2b_quote_data(q.id,v.version),o.trade_name,
+    v.rfq_version=r.current_version AND v.valid_until>now() AND public.b2b_supplier_eligible(v.supplier_org)
+  FROM public.institutional_requests r JOIN public.institutional_quotes q ON q.rfq_id=r.id AND q.current_version IS NOT NULL
+  JOIN public.b2b_quote_versions v ON v.quote_id=q.id AND v.version=q.current_version
+  JOIN public.organizations o ON o.id=v.supplier_org
+  WHERE r.organization_id=p_org AND r.id=p_rfq AND r.quote_deadline<=now() AND r.status IN ('receiving','evaluation','partially_awarded','awarded')
+    AND public.b2b_buyer_sourcing(p_actor,p_org,p_rfq,'b2b.source')
+    AND (p_after IS NULL OR q.id>p_after)
+  ORDER BY q.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_rfq_award(p_actor uuid,p_org uuid,p_rfq uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rfq public.institutional_requests; bid public.b2b_quote_versions; quoted public.b2b_quote_lines;
+  original public.b2b_rfq_versions; entry jsonb; existing numeric; supplier_used numeric;
+  qty numeric; cap_minor bigint; subtotal bigint:=0; taxes bigint:=0; base bigint; tax bigint;
+  priced jsonb:='[]'; award_id uuid; scope text:='b2b.award:'||p_org; cached jsonb; next_status text; budget record;
+  requested_sizes jsonb; remaining_sizes jsonb; approved_sizes jsonb;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  IF NOT public.b2b_buyer_sourcing(p_actor,p_org,p_rfq,'b2b.source') THEN RETURN NULL; END IF;
+  SELECT * INTO rfq FROM public.institutional_requests WHERE organization_id=p_org AND id=p_rfq FOR UPDATE;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('rfqId',p_rfq,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF rfq.status NOT IN ('receiving','evaluation','partially_awarded') OR rfq.quote_deadline>clock_timestamp()
+    OR rfq.current_version<>(p_data->>'rfqVersion')::int THEN
+    RAISE EXCEPTION 'Only the current RFQ can be awarded after submissions close.' USING ERRCODE='TP409';
+  END IF;
+  SELECT v.* INTO bid FROM public.b2b_quote_versions v
+    JOIN public.institutional_quotes q ON q.id=v.quote_id AND q.current_version=v.version
+    WHERE v.buyer_org=p_org AND v.rfq_id=p_rfq AND v.quote_id=(p_data->>'quoteId')::uuid AND v.version=(p_data->>'quoteVersion')::int;
+  IF NOT FOUND OR bid.rfq_version<>rfq.current_version OR bid.valid_until<=clock_timestamp()
+    OR NOT public.b2b_supplier_eligible(bid.supplier_org) OR NOT public.b2b_supplier_can_bid(bid.supplier_org,p_org,p_rfq) THEN
+    RAISE EXCEPTION 'Select a current, eligible, unexpired quotation.' USING ERRCODE='TP409';
+  END IF;
+  IF bid.deviations IS NOT NULL AND (p_data->>'acceptDeviations')::boolean IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'Explicitly accept the disclosed quotation deviations before awarding.' USING ERRCODE='TP409';
+  END IF;
+  SELECT * INTO original FROM public.b2b_rfq_versions WHERE buyer_org=p_org AND rfq_id=p_rfq AND version=rfq.current_version;
+  SELECT estimated_minor INTO cap_minor FROM public.b2b_requisition_versions
+    WHERE organization_id=p_org AND requisition_id=rfq.requisition_id AND revision=rfq.requisition_revision;
+
+  FOR entry IN SELECT value FROM jsonb_array_elements(p_data->'lines') LOOP
+    SELECT * INTO quoted FROM public.b2b_quote_lines
+      WHERE quote_id=bid.quote_id AND version=bid.version AND line_no=(entry->>'lineNo')::int;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The selected quotation does not contain that line.' USING ERRCODE='22023'; END IF;
+    qty:=(entry->>'quantity')::numeric;
+    SELECT COALESCE(sum(l.quantity),0),COALESCE(sum(l.quantity) FILTER(WHERE a.quote_id=bid.quote_id),0)
+    INTO existing,supplier_used FROM public.b2b_rfq_awards a JOIN public.b2b_rfq_award_lines l ON l.award_id=a.id
+    WHERE a.buyer_org=p_org AND a.rfq_id=p_rfq AND l.line_no=quoted.line_no;
+    IF qty<=0 OR qty+supplier_used>quoted.quantity
+      OR qty+existing>(original.lines->(quoted.line_no-1)->>'quantity')::numeric
+      OR (original.lines->(quoted.line_no-1)->>'unit'='piece' AND trunc(qty)<>qty) THEN
+      RAISE EXCEPTION 'The proposed award exceeds the available quantity.' USING ERRCODE='TP409';
+    END IF;
+    approved_sizes:=coalesce(original.lines->(quoted.line_no-1)->'sizes','{}'::jsonb);
+    requested_sizes:=coalesce(entry->'sizes','{}'::jsonb);
+    IF approved_sizes<>'{}'::jsonb THEN
+      SELECT coalesce(jsonb_object_agg(approved.key,(approved.value::int-coalesce(used.quantity,0)))
+        FILTER (WHERE approved.value::int>coalesce(used.quantity,0)),'{}') INTO remaining_sizes
+      FROM jsonb_each_text(approved_sizes) approved
+      LEFT JOIN (
+        SELECT size.key,sum(size.value::int) quantity
+        FROM public.b2b_rfq_awards a JOIN public.b2b_rfq_award_lines l ON l.award_id=a.id
+        CROSS JOIN LATERAL jsonb_each_text(l.sizes) size
+        WHERE a.buyer_org=p_org AND a.rfq_id=p_rfq AND l.line_no=quoted.line_no GROUP BY size.key
+      ) used ON used.key=approved.key;
+      IF requested_sizes='{}'::jsonb AND qty+existing=(original.lines->(quoted.line_no-1)->>'quantity')::numeric THEN
+        requested_sizes:=remaining_sizes;
+      END IF;
+      IF (SELECT coalesce(sum(value::int),0) FROM jsonb_each_text(requested_sizes))<>qty
+        OR EXISTS(SELECT 1 FROM jsonb_each_text(requested_sizes) s
+          WHERE s.value::int<1 OR s.value::int>coalesce((remaining_sizes->>s.key)::int,0))
+      THEN RAISE EXCEPTION 'Allocate the available approved quantities by size.' USING ERRCODE='TP409'; END IF;
+    ELSIF requested_sizes<>'{}'::jsonb THEN
+      RAISE EXCEPTION 'The approved RFQ line has no size breakdown.' USING ERRCODE='22023';
+    END IF;
+    -- Round cumulative accepted quantities so splitting an allocation cannot change its price.
+    base:=round((qty+supplier_used)*quoted.unit_minor)::bigint-round(supplier_used*quoted.unit_minor)::bigint;
+    tax:=round(round((qty+supplier_used)*quoted.unit_minor)*quoted.tax_bps/10000)::bigint
+      -round(round(supplier_used*quoted.unit_minor)*quoted.tax_bps/10000)::bigint;
+    IF base<=0 THEN RAISE EXCEPTION 'The proposed quantity is below the billable increment.' USING ERRCODE='22023'; END IF;
+    subtotal:=subtotal+base;
+    taxes:=taxes+tax;
+    priced:=priced||jsonb_build_array(jsonb_build_object('line',quoted.line_no,'qty',qty,'base',base,'tax',tax,'sizes',requested_sizes));
+  END LOOP;
+  IF rfq.accepted_minor+subtotal+taxes>cap_minor THEN
+    RAISE EXCEPTION 'The award exceeds the approved requisition amount.' USING ERRCODE='TP409';
+  END IF;
+
+  FOR budget IN SELECT b.id FROM public.b2b_budget_reservations r JOIN public.b2b_budgets b ON b.id=r.budget_id AND b.organization_id=r.organization_id
+    WHERE r.organization_id=p_org AND r.requisition_id=rfq.requisition_id AND r.revision=rfq.requisition_revision AND r.released_at IS NULL
+    ORDER BY b.id FOR UPDATE OF b
+  LOOP
+    UPDATE public.b2b_budgets SET committed_minor=committed_minor+subtotal+taxes WHERE organization_id=p_org AND id=budget.id;
+  END LOOP;
+  IF NOT FOUND THEN RAISE EXCEPTION 'The requisition has no current budget reservation.' USING ERRCODE='TP409'; END IF;
+
+  INSERT INTO public.b2b_rfq_awards(buyer_org,rfq_id,rfq_version,quote_id,quote_version,supplier_org,awarded_by,subtotal_minor,tax_minor,total_minor,reason,accepted_deviations)
+  VALUES(p_org,p_rfq,rfq.current_version,bid.quote_id,bid.version,bid.supplier_org,p_actor,subtotal,taxes,subtotal+taxes,p_data->>'reason',bid.deviations IS NOT NULL)
+  RETURNING id INTO award_id;
+  INSERT INTO public.b2b_rfq_award_lines(award_id,line_no,quantity,subtotal_minor,tax_minor,sizes)
+  SELECT award_id,x.line,x.qty,x.base,x.tax,x.sizes FROM jsonb_to_recordset(priced) x(line int,qty numeric,base bigint,tax bigint,sizes jsonb);
+  SELECT CASE WHEN bool_and((item.value->>'quantity')::numeric=COALESCE(t.quantity,0)) THEN 'awarded' ELSE 'partially_awarded' END INTO next_status
+  FROM jsonb_array_elements(original.lines) WITH ORDINALITY item(value,ordinality)
+  LEFT JOIN (SELECT l.line_no,sum(l.quantity) AS quantity FROM public.b2b_rfq_awards a JOIN public.b2b_rfq_award_lines l ON l.award_id=a.id
+    WHERE a.buyer_org=p_org AND a.rfq_id=p_rfq GROUP BY l.line_no) t ON t.line_no=item.ordinality;
+  UPDATE public.institutional_requests SET status=next_status,accepted_minor=accepted_minor+subtotal+taxes
+    WHERE organization_id=p_org AND id=p_rfq;
+  INSERT INTO public.notifications(user_id,category,title,body)
+  SELECT owner_user_id,'partner','Institutional RFQ allocation recorded',rfq.rfq_number FROM public.organizations WHERE id=bid.supplier_org;
+  PERFORM public.b2b_rfq_track(p_actor,p_org,p_rfq,rfq.current_version,'allocation_recorded',p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',award_id,'status',next_status,'totalMinor',(subtotal+taxes)::text));
+END $$;
+
+CREATE FUNCTION public.b2b_thread_access(p_actor uuid,p_org uuid,p_rfq uuid,p_buyer uuid,p_supplier uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS(SELECT 1 FROM public.institutional_requests r WHERE r.id=p_rfq AND r.organization_id=p_buyer
+    AND r.status NOT IN ('draft','cancelled') AND public.b2b_supplier_can_bid(p_supplier,p_buyer,p_rfq))
+    AND (
+      (p_org=p_buyer AND public.b2b_buyer_sourcing(p_actor,p_buyer,p_rfq,'b2b.source') AND public.b2b_supplier_eligible(p_supplier)
+        AND EXISTS (SELECT 1 FROM public.b2b_rfq_invitations i WHERE i.buyer_org=p_buyer AND i.rfq_id=p_rfq AND i.supplier_org=p_supplier
+          UNION ALL SELECT 1 FROM public.institutional_quotes q WHERE q.rfq_id=p_rfq AND q.bidder_organization_id=p_supplier AND q.current_version IS NOT NULL
+          UNION ALL SELECT 1 FROM public.b2b_rfq_messages m WHERE m.buyer_org=p_buyer AND m.rfq_id=p_rfq AND m.supplier_org=p_supplier))
+      OR (p_org=p_supplier AND public.b2b_supplier_actor(p_actor,p_supplier))
+    )
+$$;
+
+CREATE FUNCTION public.b2b_message_send(p_actor uuid,p_org uuid,p_rfq uuid,p_supplier uuid,p_key uuid,p_body text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE rfq public.institutional_requests; saved uuid; cached jsonb; scope text:='b2b.message:'||p_org;
+BEGIN
+  SELECT * INTO rfq FROM public.institutional_requests WHERE id=p_rfq AND requisition_id IS NOT NULL FOR SHARE;
+  IF NOT FOUND OR NOT public.b2b_thread_access(p_actor,p_org,p_rfq,rfq.organization_id,p_supplier) THEN RETURN NULL; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('rfq',p_rfq,'supplier',p_supplier,'body',p_body));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  INSERT INTO public.b2b_rfq_messages(buyer_org,rfq_id,rfq_version,supplier_org,author_id,sent_by_buyer,body)
+  VALUES(rfq.organization_id,p_rfq,rfq.current_version,p_supplier,p_actor,p_org=rfq.organization_id,p_body) RETURNING id INTO saved;
+  PERFORM public.identity_audit(p_actor,'b2b.rfq.clarification','b2b_rfq_message',saved,p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved));
+END $$;
+
+CREATE FUNCTION public.b2b_message_list(p_actor uuid,p_org uuid,p_rfq uuid,p_supplier uuid,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,"rfqVersion" int,"sentByBuyer" boolean,body text,"createdAt" timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT m.id,m.rfq_version,m.sent_by_buyer,m.body,m.created_at
+  FROM public.b2b_rfq_messages m WHERE m.rfq_id=p_rfq AND m.supplier_org=p_supplier
+    AND public.b2b_thread_access(p_actor,p_org,p_rfq,m.buyer_org,p_supplier) AND (p_after IS NULL OR m.id>p_after)
+  ORDER BY m.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_awards_page(p_actor uuid,p_org uuid,p_rfq uuid,p_supplier boolean,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,"supplierId" uuid,"quoteId" uuid,"quoteVersion" int,"totalMinor" text,lines jsonb)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT a.id,a.supplier_org,a.quote_id,a.quote_version,a.total_minor::text,
+    (SELECT jsonb_agg(jsonb_build_object('lineNo',l.line_no,'quantity',l.quantity::text,
+      'subtotalMinor',l.subtotal_minor::text,'taxMinor',l.tax_minor::text,'sizes',l.sizes) ORDER BY l.line_no)
+     FROM public.b2b_rfq_award_lines l WHERE l.award_id=a.id)
+  FROM public.b2b_rfq_awards a WHERE a.rfq_id=p_rfq AND (p_after IS NULL OR a.id>p_after)
+    AND (CASE WHEN p_supplier THEN a.supplier_org=p_org AND public.b2b_supplier_actor(p_actor,p_org)
+      ELSE a.buyer_org=p_org AND public.b2b_buyer_sourcing(p_actor,p_org,p_rfq,'b2b.read') END)
+  ORDER BY a.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_expire_rfqs() RETURNS int
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE item record; ended int:=0;
+BEGIN
+  FOR item IN SELECT id,organization_id,current_version FROM public.institutional_requests
+    WHERE requisition_id IS NOT NULL AND status='receiving' AND quote_deadline<=now()
+    ORDER BY quote_deadline,id LIMIT 100 FOR UPDATE SKIP LOCKED
+  LOOP
+    UPDATE public.institutional_requests SET status='evaluation' WHERE organization_id=item.organization_id AND id=item.id;
+    PERFORM public.b2b_rfq_track(NULL,item.organization_id,item.id,item.current_version,'deadline_elapsed',NULL);
+    ended:=ended+1;
+  END LOOP;
+  RETURN ended;
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['b2b_rfq_versions','b2b_quote_versions','b2b_quote_lines','b2b_rfq_awards','b2b_rfq_award_lines','b2b_rfq_messages']
+  LOOP
+    EXECUTE format('CREATE TRIGGER b2b_sourcing_immutable BEFORE UPDATE OR DELETE ON public.%I
+      FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation()',t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['b2b_rfq_versions','b2b_rfq_invitations','b2b_quote_versions','b2b_quote_lines','b2b_rfq_awards','b2b_rfq_award_lines','b2b_rfq_messages']
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',t);
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC,anon,authenticated',t);
+  END LOOP;
+END $$;
+
+REVOKE ALL ON FUNCTION public.b2b_supplier_eligible(uuid),public.b2b_supplier_actor(uuid,uuid),
+  public.b2b_supplier_can_bid(uuid,uuid,uuid),public.b2b_buyer_sourcing(uuid,uuid,uuid,text),public.b2b_rfq_track(uuid,uuid,uuid,int,text,text),
+  public.b2b_rfq_create(uuid,uuid,uuid,jsonb,text),public.b2b_rfq_change(uuid,uuid,uuid,text,uuid,jsonb,text),
+  public.b2b_quote_submit(uuid,uuid,uuid,uuid,uuid,jsonb,text),public.b2b_quote_data(uuid,int),public.b2b_quote_read(uuid,uuid,uuid,int),public.b2b_quote_for_rfq(uuid,uuid,uuid),
+  public.b2b_rfq_page(uuid,uuid,boolean,uuid,int),public.b2b_rfq_get(uuid,uuid,uuid,int,boolean),public.b2b_quote_comparison(uuid,uuid,uuid,uuid,int),
+  public.b2b_rfq_award(uuid,uuid,uuid,uuid,jsonb,text),public.b2b_thread_access(uuid,uuid,uuid,uuid,uuid),
+  public.b2b_message_send(uuid,uuid,uuid,uuid,uuid,text,text),public.b2b_message_list(uuid,uuid,uuid,uuid,uuid,int),
+  public.b2b_awards_page(uuid,uuid,uuid,boolean,uuid,int),public.b2b_expire_rfqs()
+FROM PUBLIC,anon,authenticated;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+    GRANT EXECUTE ON FUNCTION public.b2b_rfq_create(uuid,uuid,uuid,jsonb,text),public.b2b_rfq_change(uuid,uuid,uuid,text,uuid,jsonb,text),
+      public.b2b_quote_submit(uuid,uuid,uuid,uuid,uuid,jsonb,text),public.b2b_quote_read(uuid,uuid,uuid,int),public.b2b_quote_for_rfq(uuid,uuid,uuid),
+      public.b2b_rfq_page(uuid,uuid,boolean,uuid,int),public.b2b_rfq_get(uuid,uuid,uuid,int,boolean),public.b2b_quote_comparison(uuid,uuid,uuid,uuid,int),
+      public.b2b_rfq_award(uuid,uuid,uuid,uuid,jsonb,text),public.b2b_message_send(uuid,uuid,uuid,uuid,uuid,text,text),
+      public.b2b_message_list(uuid,uuid,uuid,uuid,uuid,int),public.b2b_awards_page(uuid,uuid,uuid,boolean,uuid,int)
+    TO tailorpath_api;
+  END IF;
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+    GRANT EXECUTE ON FUNCTION public.b2b_expire_rfqs() TO tailorpath_worker;
+  END IF;
+END $$;
+-- <<< END MIGRATION: 0061_b2b_sourcing.sql
+
+-- >>> BEGIN MIGRATION: 0062_b2b_purchase_orders_and_samples.sql
+CREATE TABLE public.b2b_purchase_orders (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  buyer_org uuid NOT NULL REFERENCES public.b2b_institutions(organization_id),
+  supplier_org uuid NOT NULL REFERENCES public.organizations(id),
+  award_id uuid NOT NULL UNIQUE REFERENCES public.b2b_rfq_awards(id),
+  reference text NOT NULL UNIQUE DEFAULT public.generate_business_code('TP-IPO'),
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','pending','approved','issued','acknowledged')),
+  created_by uuid NOT NULL REFERENCES public.profiles(id),
+  approved_by uuid REFERENCES public.profiles(id),
+  issued_at timestamptz,
+  acknowledged_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (buyer_org<>supplier_org),
+  CHECK (approved_by IS NULL OR approved_by<>created_by)
+);
+CREATE INDEX b2b_po_buyer_page ON public.b2b_purchase_orders(buyer_org,id);
+CREATE INDEX b2b_po_supplier_page ON public.b2b_purchase_orders(supplier_org,id) WHERE status IN ('issued','acknowledged');
+
+CREATE TABLE public.b2b_purchase_order_versions (
+  order_id uuid NOT NULL REFERENCES public.b2b_purchase_orders(id),
+  version int NOT NULL CHECK (version>0),
+  commercial_snapshot jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (order_id,version)
+);
+
+CREATE TABLE public.b2b_quality_samples (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  order_id uuid NOT NULL REFERENCES public.b2b_purchase_orders(id),
+  order_version int NOT NULL,
+  line_no int NOT NULL CHECK (line_no BETWEEN 1 AND 100),
+  kind text NOT NULL CHECK (kind IN ('preproduction_garment','fabric_swatch','color','embroidery','size_set')),
+  quantity int NOT NULL CHECK (quantity BETWEEN 1 AND 100),
+  due_at timestamptz NOT NULL,
+  requested_by uuid NOT NULL REFERENCES public.profiles(id),
+  status text NOT NULL DEFAULT 'requested' CHECK (status IN ('requested','submitted','under_inspection','changes_requested','rejected','approved')),
+  revision int NOT NULL DEFAULT 0 CHECK (revision>=0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (order_id,order_version) REFERENCES public.b2b_purchase_order_versions(order_id,version),
+  UNIQUE (order_id,order_version,line_no)
+);
+
+CREATE TABLE public.b2b_sample_submissions (
+  sample_id uuid NOT NULL REFERENCES public.b2b_quality_samples(id),
+  revision int NOT NULL CHECK (revision>0),
+  submitted_by uuid NOT NULL REFERENCES public.profiles(id),
+  physical_reference text NOT NULL CHECK (char_length(trim(physical_reference)) BETWEEN 3 AND 160),
+  notes text,
+  submitted_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (sample_id,revision)
+);
+
+CREATE TABLE public.b2b_sample_reviews (
+  sample_id uuid NOT NULL,
+  revision int NOT NULL,
+  inspected_by uuid NOT NULL REFERENCES public.profiles(id),
+  decision text NOT NULL CHECK (decision IN ('approved','rejected','changes_requested')),
+  observations text NOT NULL CHECK (char_length(trim(observations)) BETWEEN 3 AND 2000),
+  inspected_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (sample_id,revision),
+  FOREIGN KEY (sample_id,revision) REFERENCES public.b2b_sample_submissions(sample_id,revision)
+);
+
+CREATE FUNCTION public.b2b_po_access(p_actor uuid,p_org uuid,p_order uuid,p_permission text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.b2b_purchase_orders o JOIN public.b2b_rfq_awards a ON a.id=o.award_id AND a.buyer_org=o.buyer_org
+    WHERE o.id=p_order AND (
+      (p_org=o.buyer_org AND public.b2b_buyer_sourcing(p_actor,p_org,a.rfq_id,p_permission)) OR
+      (p_org=o.supplier_org AND o.status IN ('issued','acknowledged') AND p_permission='b2b.read' AND public.b2b_supplier_actor(p_actor,p_org))
+    )
+  )
+$$;
+
+CREATE FUNCTION public.b2b_po_create(p_actor uuid,p_org uuid,p_award uuid,p_key uuid,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE award public.b2b_rfq_awards; rfq public.institutional_requests; quote public.b2b_quote_versions;
+  saved public.b2b_purchase_orders; buyer public.organizations; supplier public.organizations; scope text:='b2b.po:'||p_org; cached jsonb;
+  lines jsonb;
+BEGIN
+  SELECT * INTO buyer FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT * INTO award FROM public.b2b_rfq_awards WHERE buyer_org=p_org AND id=p_award;
+  IF NOT FOUND OR NOT public.b2b_buyer_sourcing(p_actor,p_org,award.rfq_id,'b2b.source') THEN RETURN NULL; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('award',p_award));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+
+  SELECT * INTO rfq FROM public.institutional_requests WHERE id=award.rfq_id AND organization_id=p_org FOR UPDATE;
+  IF NOT public.b2b_supplier_eligible(award.supplier_org) THEN
+    RAISE EXCEPTION 'The awarded supplier is no longer eligible.' USING ERRCODE='TP409';
+  END IF;
+  IF buyer.business_address IS NULL THEN RAISE EXCEPTION 'Set an institution billing address before creating a purchase order.' USING ERRCODE='TP409'; END IF;
+
+  SELECT * INTO supplier FROM public.organizations WHERE id=award.supplier_org;
+  SELECT * INTO quote FROM public.b2b_quote_versions WHERE buyer_org=p_org AND quote_id=award.quote_id AND version=award.quote_version;
+  SELECT jsonb_agg(((f.lines->(l.line_no-1))-'sizes')||jsonb_build_object(
+    'lineNo',l.line_no,'quantity',l.quantity::text,'sizes',l.sizes,'unitMinor',q.unit_minor::text,
+    'taxBps',q.tax_bps,'subtotalMinor',l.subtotal_minor::text,'taxMinor',l.tax_minor::text,'deliveryAddress',u.delivery_address)
+    ORDER BY l.line_no) INTO lines
+  FROM public.b2b_rfq_award_lines l
+  JOIN public.b2b_quote_lines q ON q.quote_id=award.quote_id AND q.version=award.quote_version AND q.line_no=l.line_no
+  JOIN public.b2b_rfq_versions f ON f.buyer_org=p_org AND f.rfq_id=award.rfq_id AND f.version=award.rfq_version
+  JOIN public.b2b_requisition_versions v ON v.organization_id=p_org AND v.requisition_id=rfq.requisition_id AND v.revision=rfq.requisition_revision
+  JOIN public.b2b_units u ON u.organization_id=p_org AND u.id=(v.requirements->(l.line_no-1)->>'locationId')::uuid
+  WHERE l.award_id=award.id;
+
+  INSERT INTO public.b2b_purchase_orders(buyer_org,supplier_org,award_id,created_by)
+  VALUES(p_org,award.supplier_org,award.id,p_actor) ON CONFLICT(award_id) DO NOTHING RETURNING * INTO saved;
+  IF NOT FOUND THEN RAISE EXCEPTION 'An institutional purchase order already exists for this allocation.' USING ERRCODE='TP409'; END IF;
+  INSERT INTO public.b2b_purchase_order_versions(order_id,version,commercial_snapshot)
+  VALUES(saved.id,1,jsonb_build_object('buyerName',buyer.legal_name,'supplierName',supplier.legal_name,
+    'billingAddress',buyer.business_address,'buyerGstin',buyer.gstin,'supplierGstin',supplier.gstin,
+    'rfqId',award.rfq_id,'rfqVersion',award.rfq_version,'quoteId',award.quote_id,'quoteVersion',award.quote_version,
+    'targetDelivery',rfq.target_delivery_date,'leadDays',quote.lead_days,'paymentTerms',quote.payment_terms,
+    'deviations',quote.deviations,'acceptedDeviations',award.accepted_deviations,
+    'lines',lines,'currency','INR','subtotalMinor',award.subtotal_minor::text,'taxMinor',award.tax_minor::text,'totalMinor',award.total_minor::text));
+  PERFORM public.identity_audit(p_actor,'b2b.purchase_order.draft','b2b_purchase_order',saved.id,p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved.id,'reference',saved.reference,'status',saved.status,'version',1));
+END $$;
+
+CREATE FUNCTION public.b2b_po_transition(p_actor uuid,p_org uuid,p_id uuid,p_action text,p_key uuid,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE po public.b2b_purchase_orders; award public.b2b_rfq_awards; req public.b2b_requisitions; department uuid;
+  next_status text; cached jsonb; scope text:='b2b.po:'||p_org;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT * INTO po FROM public.b2b_purchase_orders WHERE id=p_id AND (buyer_org=p_org OR supplier_org=p_org) FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO award FROM public.b2b_rfq_awards WHERE buyer_org=po.buyer_org AND id=po.award_id;
+  IF p_action='acknowledge' THEN
+    IF p_org<>po.supplier_org OR NOT public.b2b_po_access(p_actor,p_org,p_id,'b2b.read') THEN RETURN NULL; END IF;
+  ELSIF p_action='approve' THEN
+    IF p_org<>po.buyer_org OR NOT public.b2b_po_access(p_actor,p_org,p_id,'b2b.read') THEN RETURN NULL; END IF;
+    SELECT r.* INTO req FROM public.b2b_requisitions r JOIN public.institutional_requests f
+      ON f.organization_id=r.organization_id AND f.requisition_id=r.id WHERE f.organization_id=p_org AND f.id=award.rfq_id;
+    SELECT v.department_id INTO department FROM public.b2b_requisition_versions v JOIN public.institutional_requests f
+      ON (f.organization_id,f.requisition_id,f.requisition_revision)=(v.organization_id,v.requisition_id,v.revision)
+      WHERE f.organization_id=p_org AND f.id=award.rfq_id;
+    IF p_actor IN (po.created_by,award.awarded_by,req.created_by) OR NOT EXISTS (
+      SELECT 1 FROM public.b2b_role_assignments a JOIN public.organization_members m ON m.id=a.membership_id AND m.organization_id=a.organization_id
+      JOIN public.organization_permissions op ON op.member_role='b2b_'||a.role_code AND op.permission_code='b2b.approve'
+      WHERE a.organization_id=p_org AND m.user_id=p_actor AND m.status='active' AND a.revoked_at IS NULL
+        AND a.membership_joined_at IS NOT DISTINCT FROM m.joined_at AND a.approval_limit_minor>=award.total_minor
+        AND (a.department_id IS NULL OR a.department_id=department)
+    ) THEN RAISE insufficient_privilege; END IF;
+  ELSE
+    IF p_org<>po.buyer_org OR NOT public.b2b_po_access(p_actor,p_org,p_id,'b2b.source') THEN RETURN NULL; END IF;
+  END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'action',p_action));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  next_status:=CASE
+    WHEN p_action='submit' AND po.status='draft' THEN 'pending'
+    WHEN p_action='approve' AND po.status='pending' THEN 'approved'
+    WHEN p_action='issue' AND po.status='approved' AND public.b2b_supplier_eligible(po.supplier_org) THEN 'issued'
+    WHEN p_action='acknowledge' AND po.status='issued' THEN 'acknowledged'
+  END;
+  IF next_status IS NULL THEN RAISE EXCEPTION 'The purchase order cannot perform that transition.' USING ERRCODE='TP409'; END IF;
+  UPDATE public.b2b_purchase_orders SET status=next_status,
+    approved_by=CASE WHEN next_status='approved' THEN p_actor ELSE approved_by END,
+    issued_at=CASE WHEN next_status='issued' THEN now() ELSE issued_at END,
+    acknowledged_at=CASE WHEN next_status='acknowledged' THEN now() ELSE acknowledged_at END
+  WHERE id=p_id AND buyer_org=po.buyer_org;
+  PERFORM public.identity_audit(p_actor,'b2b.purchase_order.'||next_status,'b2b_purchase_order',p_id,p_request);
+  INSERT INTO public.outbox_events(aggregate_type,aggregate_id,event_type,payload)
+  VALUES('b2b_purchase_order',p_id,'b2b.purchase_order.'||next_status,jsonb_build_object('buyerOrganizationId',po.buyer_org,'supplierOrganizationId',po.supplier_org));
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'status',next_status));
+END $$;
+
+CREATE FUNCTION public.b2b_po_sample_gate(p_order uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.b2b_purchase_order_versions v WHERE v.order_id=p_order AND v.version=1
+      AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(v.commercial_snapshot->'lines') l
+        WHERE (l->>'requiresSample')::boolean IS TRUE AND NOT EXISTS (
+          SELECT 1 FROM public.b2b_quality_samples s JOIN public.b2b_sample_reviews r ON r.sample_id=s.id AND r.revision=s.revision
+          WHERE s.order_id=v.order_id AND s.order_version=v.version AND s.line_no=(l->>'lineNo')::int
+            AND s.status='approved' AND r.decision='approved' AND s.kind='preproduction_garment'
+        )
+      )
+  )
+$$;
+
+CREATE FUNCTION public.b2b_po_get(p_actor uuid,p_org uuid,p_order uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT jsonb_build_object('id',o.id,'reference',o.reference,'status',o.status,'version',v.version,
+    'issuedAt',o.issued_at,'acknowledgedAt',o.acknowledged_at,'commercialSnapshot',v.commercial_snapshot,
+    'sampleGateSatisfied',public.b2b_po_sample_gate(o.id),'samples',coalesce((
+      SELECT jsonb_agg(jsonb_build_object('id',s.id,'lineNo',s.line_no,'kind',s.kind,'quantity',s.quantity,'status',s.status,
+        'revision',s.revision,'physicalReference',x.physical_reference,'observations',r.observations) ORDER BY s.line_no)
+      FROM public.b2b_quality_samples s LEFT JOIN public.b2b_sample_submissions x ON (x.sample_id,x.revision)=(s.id,s.revision)
+      LEFT JOIN public.b2b_sample_reviews r ON (r.sample_id,r.revision)=(s.id,s.revision)
+      WHERE s.order_id=o.id AND s.order_version=v.version),'[]'::jsonb))
+  FROM public.b2b_purchase_orders o JOIN public.b2b_purchase_order_versions v ON v.order_id=o.id AND v.version=1
+  WHERE o.id=p_order AND (public.b2b_po_access(p_actor,p_org,p_order,'b2b.read') OR public.b2b_po_access(p_actor,p_org,p_order,'b2b.inspect'))
+$$;
+
+CREATE FUNCTION public.b2b_po_page(p_actor uuid,p_org uuid,p_after uuid,p_limit int)
+RETURNS TABLE(id uuid,reference text,status text,"totalMinor" text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+  SELECT o.id,o.reference,o.status,v.commercial_snapshot->>'totalMinor'
+  FROM public.b2b_purchase_orders o JOIN public.b2b_purchase_order_versions v ON v.order_id=o.id AND v.version=1
+  WHERE (o.buyer_org=p_org OR o.supplier_org=p_org) AND (p_after IS NULL OR o.id>p_after)
+    AND (public.b2b_po_access(p_actor,p_org,o.id,'b2b.read') OR public.b2b_po_access(p_actor,p_org,o.id,'b2b.inspect'))
+  ORDER BY o.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+CREATE FUNCTION public.b2b_sample_open(p_actor uuid,p_org uuid,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE po public.b2b_purchase_orders; saved uuid; line jsonb; scope text:='b2b.sample:'||p_org; cached jsonb;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT * INTO po FROM public.b2b_purchase_orders WHERE buyer_org=p_org AND id=(p_data->>'purchaseOrderId')::uuid FOR SHARE;
+  IF NOT FOUND OR NOT (public.b2b_po_access(p_actor,p_org,po.id,'b2b.inspect') OR public.b2b_po_access(p_actor,p_org,po.id,'b2b.source'))
+    THEN RETURN NULL; END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,p_data);
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF po.status NOT IN ('issued','acknowledged') OR (p_data->>'dueAt')::timestamptz<=clock_timestamp() THEN
+    RAISE EXCEPTION 'Samples require an issued purchase order and a future due date.' USING ERRCODE='TP409';
+  END IF;
+  SELECT l INTO line FROM public.b2b_purchase_order_versions v CROSS JOIN LATERAL jsonb_array_elements(v.commercial_snapshot->'lines') l
+    WHERE v.order_id=po.id AND v.version=1 AND (l->>'lineNo')::int=(p_data->>'lineNo')::int;
+  IF NOT FOUND OR ((line->>'requiresSample')::boolean IS TRUE AND p_data->>'kind'<>'preproduction_garment') THEN
+    RAISE EXCEPTION 'The sample must match the selected order line and requirement.' USING ERRCODE='22023';
+  END IF;
+  INSERT INTO public.b2b_quality_samples(order_id,order_version,line_no,kind,quantity,due_at,requested_by)
+  VALUES(po.id,1,(p_data->>'lineNo')::int,p_data->>'kind',(p_data->>'quantity')::int,(p_data->>'dueAt')::timestamptz,p_actor)
+  RETURNING id INTO saved;
+  PERFORM public.identity_audit(p_actor,'b2b.sample.requested','b2b_quality_sample',saved,p_request);
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',saved,'status','requested'));
+END $$;
+
+CREATE FUNCTION public.b2b_sample_change(p_actor uuid,p_org uuid,p_id uuid,p_action text,p_key uuid,p_data jsonb,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE sample public.b2b_quality_samples; po public.b2b_purchase_orders; next_status text; next_revision int;
+  scope text:='b2b.sample:'||p_org; cached jsonb;
+BEGIN
+  PERFORM 1 FROM public.organizations WHERE id=p_org FOR SHARE;
+  SELECT s.* INTO sample FROM public.b2b_quality_samples s JOIN public.b2b_purchase_orders o ON o.id=s.order_id
+    WHERE s.id=p_id AND (o.buyer_org=p_org OR o.supplier_org=p_org) FOR UPDATE OF s;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO po FROM public.b2b_purchase_orders WHERE id=sample.order_id;
+  IF p_action='submit' THEN
+    IF p_org<>po.supplier_org OR NOT public.b2b_po_access(p_actor,p_org,po.id,'b2b.read') THEN RETURN NULL; END IF;
+  ELSE
+    IF p_org<>po.buyer_org OR NOT public.b2b_po_access(p_actor,p_org,po.id,'b2b.inspect') THEN RETURN NULL; END IF;
+  END IF;
+  cached:=public.commerce_begin_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'action',p_action,'data',p_data));
+  IF cached IS NOT NULL THEN RETURN cached; END IF;
+  IF sample.revision IS DISTINCT FROM (p_data->>'revision')::int THEN
+    RAISE EXCEPTION 'Reload the sample revision.' USING ERRCODE='TP409';
+  END IF;
+  next_revision:=sample.revision;
+  IF p_action='submit' AND sample.status IN ('requested','changes_requested','rejected') THEN
+    next_revision:=sample.revision+1;
+    INSERT INTO public.b2b_sample_submissions(sample_id,revision,submitted_by,physical_reference,notes)
+    VALUES(p_id,next_revision,p_actor,p_data->>'physicalReference',p_data->>'notes');
+    next_status:='submitted';
+  ELSIF p_action='inspect' AND sample.status='submitted' THEN next_status:='under_inspection';
+  ELSIF p_action='review' AND sample.status='under_inspection' THEN
+    IF EXISTS (SELECT 1 FROM public.b2b_sample_submissions s WHERE s.sample_id=p_id AND s.revision=sample.revision AND s.submitted_by=p_actor) THEN
+      RAISE insufficient_privilege;
+    END IF;
+    next_status:=p_data->>'decision';
+    INSERT INTO public.b2b_sample_reviews(sample_id,revision,inspected_by,decision,observations)
+    VALUES(p_id,sample.revision,p_actor,next_status,p_data->>'observations');
+  ELSE RAISE EXCEPTION 'The sample cannot perform that transition.' USING ERRCODE='TP409';
+  END IF;
+  UPDATE public.b2b_quality_samples SET revision=next_revision,status=next_status WHERE id=p_id AND order_id=po.id;
+  PERFORM public.identity_audit(p_actor,'b2b.sample.'||next_status,'b2b_quality_sample',p_id,p_request,jsonb_build_object('revision',next_revision));
+  RETURN public.commerce_end_command(p_actor,scope,p_key,jsonb_build_object('id',p_id,'status',next_status,'revision',next_revision));
+END $$;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['b2b_purchase_order_versions','b2b_sample_submissions','b2b_sample_reviews']
+  LOOP
+    EXECUTE format('CREATE TRIGGER b2b_agreement_immutable BEFORE UPDATE OR DELETE ON public.%I
+      FOR EACH ROW EXECUTE FUNCTION public.prevent_immutable_mutation()',t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['b2b_purchase_orders','b2b_purchase_order_versions','b2b_quality_samples','b2b_sample_submissions','b2b_sample_reviews']
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY',t);
+    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC,anon,authenticated',t);
+  END LOOP;
+END $$;
+
+REVOKE ALL ON FUNCTION public.b2b_po_access(uuid,uuid,uuid,text),public.b2b_po_create(uuid,uuid,uuid,uuid,text),
+  public.b2b_po_transition(uuid,uuid,uuid,text,uuid,text),public.b2b_po_sample_gate(uuid),public.b2b_po_get(uuid,uuid,uuid),
+  public.b2b_po_page(uuid,uuid,uuid,int),public.b2b_sample_open(uuid,uuid,uuid,jsonb,text),
+  public.b2b_sample_change(uuid,uuid,uuid,text,uuid,jsonb,text)
+FROM PUBLIC,anon,authenticated;
+DO $$
+BEGIN
+  IF EXISTS(SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+    GRANT EXECUTE ON FUNCTION public.b2b_po_create(uuid,uuid,uuid,uuid,text),public.b2b_po_transition(uuid,uuid,uuid,text,uuid,text),
+      public.b2b_po_get(uuid,uuid,uuid),public.b2b_po_page(uuid,uuid,uuid,int),public.b2b_sample_open(uuid,uuid,uuid,jsonb,text),
+      public.b2b_sample_change(uuid,uuid,uuid,text,uuid,jsonb,text) TO tailorpath_api;
+  END IF;
+END $$;
+-- <<< END MIGRATION: 0062_b2b_purchase_orders_and_samples.sql
+
+-- >>> BEGIN MIGRATION: 0063_admin_foundation.sql
+-- Platform access uses the identity RBAC catalog. A platform role has no implicit permissions.
+INSERT INTO public.roles(code,name,description,scope) VALUES
+ ('partner_operator','Partner operations manager','Review partner applications','platform_ops'),
+ ('commerce_operator','Commerce administrator','Catalog and commerce operations','platform_ops'),
+ ('service_operator','Service operations manager','Service operations and dispatch','platform_ops'),
+ ('cad_reviewer','CAD reviewer','Review CAD template evidence','platform_ops'),
+ ('admin_org_reviewer','Organization reviewer','Read a specifically assigned organization summary','platform_ops'),
+ ('admin_access_requester','Access requester','Submit administrative role changes','platform_ops'),
+ ('admin_access_reviewer','Access reviewer','Review and decide administrative role changes','platform_ops'),
+ ('admin_access_executor','Access executor','Execute independently approved role changes','platform_ops'),
+ ('admin_auditor','Administrative auditor','Read administrative governance audit events','platform_ops')
+ON CONFLICT (code) DO NOTHING;
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('platform.admin','platform','Manage platform publishing policy'),
+ ('users.sensitive.read','users','Read verified contact data for identity operations'),
+ ('admin.organization.read','admin','Read minimal organization summary within an explicit assignment'),
+ ('admin.roles.request','admin','Request changes to operational administrative roles'),
+ ('admin.roles.review','admin','Review and decide operational administrative role changes'),
+ ('admin.roles.execute','admin','Execute independently approved administrative role changes'),
+ ('admin.audit.read','admin','Inspect administrative access audit events')
+ON CONFLICT (code) DO NOTHING;
+
+WITH grants(role,permission) AS (VALUES
+ ('super_admin','platform.admin'),('super_admin','users.sensitive.read'),
+ ('super_admin','admin.organization.read'),('super_admin','admin.roles.request'),('super_admin','admin.audit.read'),
+ ('admin','users.sensitive.read'),
+ ('partner_operator','partners.approve'),
+ ('commerce_operator','marketplace.manage'),('commerce_operator','commerce.operations'),
+ ('service_operator','service.operations'),
+ ('cad_reviewer','cad.templates.review'),
+ ('admin_org_reviewer','admin.organization.read'),
+ ('admin_access_requester','admin.roles.request'),
+ ('admin_access_reviewer','admin.roles.review'),
+ ('admin_access_executor','admin.roles.execute'),
+ ('admin_auditor','admin.audit.read')
+)
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM grants g JOIN public.roles r ON r.code=g.role
+ JOIN public.permissions p ON p.code=g.permission ON CONFLICT DO NOTHING;
+
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT r.id,p.id FROM public.roles r CROSS JOIN public.permissions p
+ WHERE r.scope='platform_ops' AND p.code='admin.access' ON CONFLICT DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.identity_has_permission(p_user uuid,p_permission text)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS (
+   SELECT 1 FROM public.user_roles ur
+   JOIN public.roles r ON r.id=ur.role_id AND r.scope IN ('global','platform_ops')
+   JOIN public.profiles p ON p.id=ur.user_id AND p.account_status='active'
+   JOIN public.role_permissions rp ON rp.role_id=ur.role_id
+   JOIN public.permissions perm ON perm.id=rp.permission_id
+   WHERE ur.user_id=p_user AND ur.is_active AND ur.grant_status='approved'
+     AND ur.organization_id IS NULL AND perm.code=p_permission
+ )
+$$;
+
+-- Administrative projections live behind the Express authorization boundary.
+ALTER POLICY profiles_self_read ON public.profiles USING (id=public.app_current_user_id());
+ALTER POLICY orders_owner_read ON public.orders USING (user_id=public.app_current_user_id());
+ALTER POLICY vendor_orders_participant_read ON public.vendor_orders USING (
+ EXISTS (SELECT 1 FROM public.orders o WHERE o.id=vendor_orders.order_id AND o.user_id=public.app_current_user_id())
+ OR EXISTS (SELECT 1 FROM public.vendors v WHERE v.id=vendor_orders.vendor_id AND public.app_is_org_member(public.app_current_user_id(),v.organization_id))
+);
+ALTER POLICY service_bookings_participant_read ON public.service_bookings USING (
+ customer_id=public.app_current_user_id() OR EXISTS (
+   SELECT 1 FROM public.booking_assignments ba JOIN public.technicians t ON t.id=ba.technician_id
+   WHERE ba.booking_id=service_bookings.id AND t.user_id=public.app_current_user_id()
+ )
+);
+
+-- Remove the earlier role-code fallback from the publisher configuration command.
+CREATE OR REPLACE FUNCTION public.video_set_publisher_policy(p_actor uuid,p_type text,p_enabled boolean,p_trace text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT public.identity_has_permission(p_actor,'platform.admin') THEN RAISE insufficient_privilege; END IF;
+ UPDATE public.video_publishing_policy SET enabled=p_enabled WHERE publisher_type=p_type;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ PERFORM public.identity_audit(p_actor,'video.publisher_policy.updated','publisher_policy',NULL,p_trace);
+ RETURN jsonb_build_object('publisherType',p_type,'enabled',p_enabled);
+END $$;
+
+CREATE TABLE public.admin_session_revocations (
+ session_id uuid PRIMARY KEY,
+ user_id uuid NOT NULL REFERENCES public.profiles(id),
+ reason text NOT NULL CHECK (char_length(reason) BETWEEN 3 AND 480),
+ revoked_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.admin_access_suspensions (
+ user_id uuid PRIMARY KEY REFERENCES public.profiles(id),
+ reason text NOT NULL CHECK (char_length(reason) BETWEEN 3 AND 480),
+ suspended_at timestamptz NOT NULL DEFAULT now(),
+ restored_at timestamptz
+);
+
+ALTER TABLE public.admin_session_revocations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_access_suspensions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.admin_session_revocations,public.admin_access_suspensions FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.admin_has_permission(p_user uuid,p_permission text,p_org uuid DEFAULT NULL)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT NOT EXISTS (SELECT 1 FROM public.admin_access_suspensions WHERE user_id=p_user AND restored_at IS NULL)
+ AND EXISTS (
+   SELECT 1 FROM public.user_roles ur
+   JOIN public.roles r ON r.id=ur.role_id AND r.scope='platform_ops'
+   JOIN public.profiles p ON p.id=ur.user_id AND p.account_status='active'
+   JOIN public.role_permissions rp ON rp.role_id=ur.role_id
+   JOIN public.permissions perm ON perm.id=rp.permission_id AND perm.code=p_permission
+   JOIN auth.users au ON au.id=p.id
+   WHERE ur.user_id=p_user AND ur.is_active AND ur.grant_status='approved'
+     AND to_jsonb(au)->>'deleted_at' IS NULL
+     AND COALESCE((to_jsonb(au)->>'banned_until')::timestamptz <= now(),true)
+     AND ((ur.organization_id IS NULL AND r.code<>'admin_org_reviewer') OR
+       (ur.organization_id=p_org AND r.code='admin_org_reviewer'
+        AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id=p_org AND o.is_active)))
+ )
+$$;
+
+CREATE FUNCTION public.admin_has_workspace(p_user uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT public.admin_has_permission(p_user,'admin.access') OR EXISTS (
+   SELECT 1 FROM public.user_roles ur
+   WHERE ur.user_id=p_user AND ur.organization_id IS NOT NULL AND ur.is_active
+     AND public.admin_has_permission(p_user,'admin.organization.read',ur.organization_id)
+ )
+$$;
+
+CREATE FUNCTION public.admin_has_verified_totp(p_user uuid)
+RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT EXISTS (
+  SELECT 1 FROM auth.mfa_factors f WHERE f.user_id=p_user AND f.factor_type='totp' AND f.status='verified'
+ )
+$$;
+
+CREATE FUNCTION public.admin_session_state(p_user uuid,p_session uuid)
+RETURNS TABLE(issued_at timestamptz, expires_at timestamptz, totp_verified boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT s.created_at,least(s.created_at+interval '8 hours',s.not_after),public.admin_has_verified_totp(s.user_id)
+ FROM auth.sessions s WHERE s.user_id=p_user AND s.id=p_session
+ AND least(s.created_at+interval '8 hours',s.not_after)>now()
+ AND NOT EXISTS (SELECT 1 FROM public.admin_session_revocations WHERE session_id=s.id)
+ AND NOT EXISTS (SELECT 1 FROM public.admin_access_suspensions a WHERE a.user_id=s.user_id
+   AND (a.restored_at IS NULL OR s.created_at<=a.restored_at))
+ AND public.admin_has_workspace(p_user)
+$$;
+
+CREATE FUNCTION public.admin_audit_event(p_actor uuid,p_action text,p_entity text,p_id uuid,p_request text,p_after jsonb)
+RETURNS void LANGUAGE sql SET search_path=pg_catalog,public AS $$
+ INSERT INTO public.audit_logs(actor_user_id,actor_role,action,entity_type,entity_id,request_id,after_state)
+ VALUES (p_actor,(SELECT string_agg(r.code,',' ORDER BY r.code)
+   FROM public.user_roles ur JOIN public.roles r ON r.id=ur.role_id
+   WHERE ur.user_id=p_actor AND ur.organization_id IS NULL AND ur.is_active AND ur.grant_status='approved' AND r.scope='platform_ops'),
+  p_action,p_entity,p_id,p_request,p_after)
+$$;
+
+-- The database custodian owns account-wide administrative access suspension and restoration.
+CREATE FUNCTION public.admin_set_access_suspension(p_actor uuid,p_target uuid,p_suspend boolean,p_reason text,p_request text)
+RETURNS boolean LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF p_actor=p_target OR NOT public.admin_has_permission(p_actor,'platform.admin')
+   OR NULLIF(btrim(p_request),'') IS NULL OR COALESCE(char_length(btrim(p_reason)),0) NOT BETWEEN 3 AND 480
+ THEN RAISE insufficient_privilege; END IF;
+ IF p_suspend THEN
+   INSERT INTO public.admin_access_suspensions(user_id,reason) VALUES(p_target,btrim(p_reason))
+   ON CONFLICT (user_id) DO UPDATE SET reason=EXCLUDED.reason,suspended_at=now(),restored_at=NULL
+    WHERE public.admin_access_suspensions.restored_at IS NOT NULL;
+ ELSE
+   UPDATE public.admin_access_suspensions SET restored_at=clock_timestamp()
+    WHERE user_id=p_target AND restored_at IS NULL;
+ END IF;
+ IF NOT FOUND THEN RETURN false; END IF;
+ PERFORM public.admin_audit_event(p_actor,CASE WHEN p_suspend THEN 'admin.access.suspended' ELSE 'admin.access.restored' END,
+  'profile',p_target,p_request,jsonb_build_object('reason',btrim(p_reason),'suspended',p_suspend));
+ RETURN true;
+END $$;
+
+CREATE FUNCTION public.admin_revoke_session(p_user uuid,p_session uuid,p_reason text,p_request text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM public.admin_session_state(p_user,p_session)) THEN RAISE insufficient_privilege; END IF;
+ INSERT INTO public.admin_session_revocations(session_id,user_id,reason)
+ VALUES (p_session,p_user,p_reason) ON CONFLICT DO NOTHING;
+ IF FOUND THEN
+   PERFORM public.admin_audit_event(p_user,'admin.session.revoked','admin_session',p_session,p_request,jsonb_build_object('reason',p_reason));
+ END IF;
+ RETURN true;
+END $$;
+
+CREATE INDEX idx_admin_profile_name_search ON public.profiles USING gin (lower(full_name) gin_trgm_ops);
+CREATE INDEX idx_admin_profile_email_search ON public.profiles USING gin (lower(email) gin_trgm_ops) WHERE email IS NOT NULL;
+
+-- The existing identity workflows retain ownership of customer and partner role transitions.
+ALTER FUNCTION public.identity_org_action(uuid,uuid,text,uuid,jsonb,text) SECURITY DEFINER;
+ALTER FUNCTION public.identity_partner_transition(uuid,uuid,text,text,jsonb,text) SECURITY DEFINER;
+ALTER FUNCTION public.identity_privacy_process(uuid,uuid,text,text,text) SECURITY DEFINER;
+
+REVOKE ALL ON FUNCTION public.admin_has_permission(uuid,text,uuid),public.admin_has_workspace(uuid),
+ public.admin_session_state(uuid,uuid),public.admin_revoke_session(uuid,uuid,text,text),public.admin_has_verified_totp(uuid),
+ public.admin_audit_event(uuid,text,text,uuid,text,jsonb),public.admin_set_access_suspension(uuid,uuid,boolean,text,text)
+ FROM PUBLIC,anon,authenticated;
+
+DO $$ BEGIN
+ IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   REVOKE INSERT,UPDATE,DELETE,TRUNCATE ON public.user_roles,public.role_permissions,public.roles FROM tailorpath_api;
+   REVOKE UPDATE,DELETE,TRUNCATE ON public.audit_logs FROM tailorpath_api;
+   GRANT EXECUTE ON FUNCTION public.admin_has_permission(uuid,text,uuid),public.admin_has_workspace(uuid),
+    public.admin_session_state(uuid,uuid),public.admin_revoke_session(uuid,uuid,text,text) TO tailorpath_api;
+ END IF;
+ IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_worker') THEN
+   REVOKE UPDATE,DELETE,TRUNCATE ON public.audit_logs FROM tailorpath_worker;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0063_admin_foundation.sql
+
+-- >>> BEGIN MIGRATION: 0064_admin_role_approvals.sql
+CREATE TABLE public.admin_role_changes (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ request_key uuid NOT NULL,
+ target_user_id uuid NOT NULL REFERENCES public.profiles(id),
+ role_id uuid NOT NULL REFERENCES public.roles(id),
+ organization_id uuid REFERENCES public.organizations(id),
+ operation text NOT NULL CHECK (operation IN ('grant','revoke')),
+ request_reason text NOT NULL CHECK (char_length(request_reason) BETWEEN 3 AND 480),
+ requested_by uuid NOT NULL REFERENCES public.profiles(id),
+ reviewed_by uuid REFERENCES public.profiles(id),
+ approved_by uuid REFERENCES public.profiles(id),
+ executed_by uuid REFERENCES public.profiles(id),
+ state text NOT NULL DEFAULT 'pending_review' CHECK (state IN (
+  'pending_review','escalated','reviewed','approved','rejected','revision_requested','expired','stale','executed'
+ )),
+ expected_grant_id uuid,
+ expected_grant_updated_at timestamptz,
+ expected_grant_active boolean,
+ permission_version text[] NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ expires_at timestamptz NOT NULL DEFAULT (now()+interval '24 hours'),
+ UNIQUE(requested_by,request_key),
+ CHECK (target_user_id IS DISTINCT FROM requested_by),
+ CHECK (reviewed_by IS NULL OR (reviewed_by<>requested_by AND reviewed_by<>target_user_id)),
+ CHECK (approved_by IS NULL OR (approved_by<>requested_by AND approved_by<>target_user_id AND approved_by IS NOT DISTINCT FROM reviewed_by)),
+ CHECK (executed_by IS NULL OR (executed_by<>approved_by AND executed_by<>requested_by AND executed_by<>target_user_id))
+);
+
+CREATE INDEX idx_admin_role_changes_requester ON public.admin_role_changes(requested_by,id);
+CREATE INDEX idx_admin_role_change_audit ON public.audit_logs(id) WHERE action LIKE 'admin.%';
+ALTER TABLE public.admin_role_changes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.admin_role_changes FROM PUBLIC,anon,authenticated;
+
+CREATE FUNCTION public.admin_protect_role_change_terms()
+RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF (OLD.id,OLD.request_key,OLD.target_user_id,OLD.role_id,OLD.organization_id,OLD.operation,
+     OLD.request_reason,OLD.requested_by,OLD.expected_grant_id,OLD.expected_grant_updated_at,
+     OLD.expected_grant_active,OLD.permission_version,OLD.created_at,OLD.expires_at)
+    IS DISTINCT FROM
+    (NEW.id,NEW.request_key,NEW.target_user_id,NEW.role_id,NEW.organization_id,NEW.operation,
+     NEW.request_reason,NEW.requested_by,NEW.expected_grant_id,NEW.expected_grant_updated_at,
+     NEW.expected_grant_active,NEW.permission_version,NEW.created_at,NEW.expires_at)
+ THEN RAISE EXCEPTION 'Role change terms are immutable' USING ERRCODE='TP409'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_admin_protect_role_change_terms BEFORE UPDATE ON public.admin_role_changes
+ FOR EACH ROW EXECUTE FUNCTION public.admin_protect_role_change_terms();
+
+CREATE FUNCTION public.admin_role_permission_version(p_role uuid)
+RETURNS text[] LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT ARRAY(SELECT p.code FROM public.role_permissions rp JOIN public.permissions p ON p.id=rp.permission_id
+  WHERE rp.role_id=p_role ORDER BY p.code)
+$$;
+
+CREATE FUNCTION public.admin_role_change_view(item public.admin_role_changes, p_role text)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT jsonb_build_object(
+  'id',item.id,'targetUserId',item.target_user_id,'role',p_role,'organizationId',item.organization_id,
+  'operation',item.operation,'reason',item.request_reason,'permissionVersion',item.permission_version,
+  'status',CASE WHEN item.expires_at<=now() AND item.state IN ('pending_review','escalated','reviewed','approved') THEN 'expired' ELSE item.state END,
+  'requestedBy',item.requested_by,'reviewedBy',item.reviewed_by,'approvedBy',item.approved_by,'executedBy',item.executed_by,
+  'createdAt',item.created_at,'expiresAt',item.expires_at)
+$$;
+
+CREATE FUNCTION public.admin_request_role_change(
+ p_actor uuid,p_target uuid,p_code text,p_org uuid,p_operation text,p_reason text,p_key uuid,p_request text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE item public.admin_role_changes; assigned public.user_roles; role_key uuid; has_active_target boolean;
+BEGIN
+ IF NOT public.admin_has_permission(p_actor,'admin.roles.request') OR p_actor=p_target THEN RAISE insufficient_privilege; END IF;
+ -- Access governance and bootstrap roles are provisioned by the database custodian.
+ SELECT id INTO role_key FROM public.roles WHERE code=p_code AND scope='platform_ops'
+  AND (code='admin_org_reviewer')=(p_org IS NOT NULL)
+  AND code IN ('support_agent','content_moderator','finance_operator','marketplace_ops',
+   'partner_operator','commerce_operator','service_operator','cad_reviewer','admin_org_reviewer','admin_auditor');
+ IF NOT FOUND THEN RAISE EXCEPTION 'Role cannot be changed through this workflow' USING ERRCODE='TP409'; END IF;
+
+ -- A profile lock serializes requests and executions for a grantee even before a grant exists.
+ SELECT account_status='active' INTO has_active_target FROM public.profiles WHERE id=p_target FOR UPDATE;
+ IF NOT FOUND OR (p_operation='grant' AND NOT has_active_target) OR (p_org IS NOT NULL AND NOT EXISTS (
+   SELECT 1 FROM public.organizations WHERE id=p_org AND (is_active OR p_operation='revoke')
+ )) THEN RETURN NULL; END IF;
+ SELECT * INTO item FROM public.admin_role_changes WHERE requested_by=p_actor AND request_key=p_key;
+ IF FOUND THEN
+   IF (item.target_user_id,item.role_id,item.organization_id,item.operation,item.request_reason)
+      IS DISTINCT FROM (p_target,role_key,p_org,p_operation,p_reason)
+   THEN RAISE EXCEPTION 'Request key belongs to a different role change' USING ERRCODE='TP409'; END IF;
+   RETURN public.admin_role_change_view(item,p_code);
+ END IF;
+
+ SELECT * INTO assigned FROM public.user_roles WHERE user_id=p_target AND role_id=role_key
+  AND organization_id IS NOT DISTINCT FROM p_org;
+ IF (p_operation='grant' AND assigned.is_active IS TRUE) OR (p_operation='revoke' AND assigned.is_active IS DISTINCT FROM true)
+ THEN RAISE EXCEPTION 'Role grant already has the requested state' USING ERRCODE='TP409'; END IF;
+
+ INSERT INTO public.admin_role_changes (
+  request_key,target_user_id,role_id,organization_id,operation,request_reason,requested_by,
+  expected_grant_id,expected_grant_updated_at,expected_grant_active,permission_version
+ ) VALUES (p_key,p_target,role_key,p_org,p_operation,p_reason,p_actor,
+           assigned.id,assigned.updated_at,assigned.is_active,public.admin_role_permission_version(role_key))
+ ON CONFLICT (requested_by,request_key) DO NOTHING RETURNING * INTO item;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Request key belongs to a different role change' USING ERRCODE='TP409'; END IF;
+
+ PERFORM public.admin_audit_event(p_actor,'admin.role_change.requested','admin_role_change',item.id,p_request,
+  jsonb_build_object('targetUserId',p_target,'role',p_code,'organizationId',p_org,'operation',p_operation,'reason',p_reason));
+ RETURN public.admin_role_change_view(item,p_code);
+END $$;
+
+CREATE FUNCTION public.admin_transition_role_change(p_actor uuid,p_id uuid,p_action text,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE item public.admin_role_changes; assigned public.user_roles; role_code text; next_state text; target_active boolean;
+BEGIN
+ IF p_action NOT IN ('review','approve','reject','request_revision','escalate','execute')
+  OR NOT public.admin_has_permission(p_actor,CASE WHEN p_action='execute' THEN 'admin.roles.execute' ELSE 'admin.roles.review' END)
+ THEN RAISE insufficient_privilege; END IF;
+
+ SELECT * INTO item FROM public.admin_role_changes WHERE id=p_id FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p_actor IN (item.requested_by,item.target_user_id) THEN RAISE insufficient_privilege; END IF;
+ SELECT code INTO role_code FROM public.roles WHERE id=item.role_id;
+ IF p_action='execute' AND p_actor=item.approved_by THEN RAISE insufficient_privilege; END IF;
+ IF (p_action='execute' AND item.state='executed' AND item.executed_by=p_actor)
+  OR (p_action='approve' AND item.state='approved' AND item.approved_by=p_actor AND item.expires_at>clock_timestamp())
+  OR (p_action='review' AND item.state='reviewed' AND item.reviewed_by=p_actor AND item.expires_at>clock_timestamp())
+ THEN RETURN public.admin_role_change_view(item,role_code); END IF;
+
+ IF item.state IN ('rejected','revision_requested','expired','stale','executed') THEN
+   RAISE EXCEPTION 'This role change is closed' USING ERRCODE='TP409';
+ END IF;
+ IF item.expires_at<=clock_timestamp() THEN
+   RAISE EXCEPTION 'Role change approval has expired' USING ERRCODE='TP409';
+ END IF;
+
+ CASE p_action
+  WHEN 'escalate' THEN
+   IF item.state='pending_review' THEN next_state:='escalated'; END IF;
+  WHEN 'review' THEN
+   IF item.state IN ('pending_review','escalated') THEN next_state:='reviewed'; item.reviewed_by:=p_actor; END IF;
+  WHEN 'approve' THEN
+   IF item.state='reviewed' AND item.reviewed_by=p_actor THEN next_state:='approved'; item.approved_by:=p_actor; END IF;
+  WHEN 'reject' THEN
+   IF item.state IN ('pending_review','escalated','reviewed') THEN next_state:='rejected'; END IF;
+  WHEN 'request_revision' THEN
+   IF item.state IN ('pending_review','escalated','reviewed') THEN next_state:='revision_requested'; END IF;
+  WHEN 'execute' THEN
+   IF item.state='approved' THEN
+     SELECT account_status='active' INTO target_active FROM public.profiles WHERE id=item.target_user_id FOR UPDATE;
+     IF NOT public.admin_has_permission(item.approved_by,'admin.roles.review')
+      OR NOT public.admin_has_permission(item.requested_by,'admin.roles.request')
+      OR NOT public.admin_has_permission(p_actor,'admin.roles.execute') THEN RAISE insufficient_privilege; END IF;
+     IF item.expires_at<=clock_timestamp() THEN RAISE EXCEPTION 'Role change approval has expired' USING ERRCODE='TP409'; END IF;
+     IF item.operation='grant' AND NOT public.admin_has_verified_totp(item.target_user_id) THEN
+       RAISE EXCEPTION 'The target account must verify an authenticator before access can be granted' USING ERRCODE='TP409';
+     END IF;
+
+     SELECT * INTO assigned FROM public.user_roles WHERE user_id=item.target_user_id AND role_id=item.role_id
+      AND organization_id IS NOT DISTINCT FROM item.organization_id FOR UPDATE;
+     next_state:='stale';
+     IF (assigned.id,assigned.updated_at,assigned.is_active)
+        IS NOT DISTINCT FROM (item.expected_grant_id,item.expected_grant_updated_at,item.expected_grant_active)
+      AND public.admin_role_permission_version(item.role_id)=item.permission_version
+      AND (item.operation='revoke' OR (target_active AND (item.organization_id IS NULL OR EXISTS (
+        SELECT 1 FROM public.organizations WHERE id=item.organization_id AND is_active
+      ))))
+     THEN
+       IF assigned.id IS NULL THEN
+         INSERT INTO public.user_roles(user_id,role_id,organization_id,granted_by)
+          VALUES (item.target_user_id,item.role_id,item.organization_id,p_actor);
+       ELSE
+         UPDATE public.user_roles SET is_active=(item.operation='grant'),granted_by=p_actor WHERE id=assigned.id;
+       END IF;
+       next_state:='executed';
+       item.executed_by:=p_actor;
+     END IF;
+   END IF;
+ END CASE;
+ IF next_state IS NULL THEN RAISE EXCEPTION 'Role change is not in the required state' USING ERRCODE='TP409'; END IF;
+ UPDATE public.admin_role_changes SET state=next_state,reviewed_by=item.reviewed_by,approved_by=item.approved_by,executed_by=item.executed_by
+  WHERE id=p_id RETURNING * INTO item;
+ PERFORM public.admin_audit_event(p_actor,'admin.role_change.'||next_state,'admin_role_change',p_id,p_request,
+  jsonb_build_object('targetUserId',item.target_user_id,'role',role_code,'organizationId',item.organization_id,
+   'operation',item.operation,'reason',p_reason));
+ RETURN public.admin_role_change_view(item,role_code);
+END $$;
+
+CREATE FUNCTION public.admin_list_role_changes(p_actor uuid,p_cursor uuid,p_limit integer)
+RETURNS TABLE(id uuid,data jsonb) LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+ SELECT c.id,public.admin_role_change_view(c,r.code)
+ FROM public.admin_role_changes c JOIN public.roles r ON r.id=c.role_id
+ WHERE (p_cursor IS NULL OR c.id>p_cursor)
+   AND ((c.requested_by=p_actor AND public.admin_has_permission(p_actor,'admin.roles.request'))
+     OR public.admin_has_permission(p_actor,'admin.roles.review') OR public.admin_has_permission(p_actor,'admin.roles.execute'))
+ ORDER BY c.id LIMIT least(greatest(p_limit,1),101)
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_protect_role_change_terms(),public.admin_role_permission_version(uuid),public.admin_role_change_view(public.admin_role_changes,text),
+ public.admin_request_role_change(uuid,uuid,text,uuid,text,text,uuid,text),
+ public.admin_transition_role_change(uuid,uuid,text,text,text),public.admin_list_role_changes(uuid,uuid,integer) FROM PUBLIC,anon,authenticated;
+
+DO $$ BEGIN
+ IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.admin_request_role_change(uuid,uuid,text,uuid,text,text,uuid,text),
+    public.admin_transition_role_change(uuid,uuid,text,text,text),public.admin_list_role_changes(uuid,uuid,integer) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0064_admin_role_approvals.sql
+
+-- >>> BEGIN MIGRATION: 0065_refund_approval_terms.sql
+-- Bind finance approval to the terms the operator reviewed and preserve in-flight recovery.
+ALTER TABLE public.refunds ADD COLUMN approved_provider_payment_id text;
+UPDATE public.refunds r SET approved_provider_payment_id=p.provider_payment_id
+ FROM public.payments p WHERE p.id=r.payment_id AND r.commerce_key IS NOT NULL AND r.status='processing';
+
+CREATE FUNCTION public.commerce_refund_review_version(r public.refunds,p public.payments)
+RETURNS text LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+ SELECT encode(sha256(convert_to(jsonb_build_array(r.id,r.payment_id,r.currency,r.amount_minor,p.provider,p.provider_payment_id)::text,'UTF8')),'hex')
+$$;
+
+CREATE FUNCTION public.commerce_protect_refund_terms()
+RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+BEGIN
+ IF OLD.commerce_key IS NOT NULL AND (
+  (OLD.commerce_key,OLD.payment_id,OLD.currency,OLD.amount_minor)
+    IS DISTINCT FROM (NEW.commerce_key,NEW.payment_id,NEW.currency,NEW.amount_minor)
+  OR (OLD.approved_provider_payment_id IS NOT NULL
+      AND NEW.approved_provider_payment_id IS DISTINCT FROM OLD.approved_provider_payment_id)
+ ) THEN RAISE EXCEPTION 'Refund terms are immutable' USING ERRCODE='TP409'; END IF;
+ IF OLD.commerce_key IS NOT NULL AND OLD.status='processing' AND NEW.status='processed' AND
+    NEW.approved_provider_payment_id IS DISTINCT FROM (SELECT p.provider_payment_id FROM public.payments p WHERE p.id=NEW.payment_id)
+ THEN RAISE EXCEPTION 'Refund payment reference changed after approval' USING ERRCODE='TP409'; END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER trg_commerce_protect_refund_terms BEFORE UPDATE ON public.refunds
+ FOR EACH ROW EXECUTE FUNCTION public.commerce_protect_refund_terms();
+
+DROP FUNCTION public.commerce_approve_refund(uuid,uuid,text,text);
+CREATE FUNCTION public.commerce_approve_refund(p_actor uuid,p_refund uuid,p_version text,p_reason text,p_request text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE r public.refunds; p public.payments;
+BEGIN
+ IF NOT public.admin_has_permission(p_actor,'commerce.finance') THEN RAISE insufficient_privilege; END IF;
+ SELECT * INTO r FROM public.refunds WHERE id=p_refund AND commerce_key IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ -- Keep the shared payment -> refund lock order used during ledger reconciliation.
+ SELECT * INTO p FROM public.payments WHERE id=r.payment_id FOR UPDATE;
+ SELECT * INTO r FROM public.refunds WHERE id=p_refund FOR UPDATE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF r.requested_by=p_actor THEN RAISE insufficient_privilege; END IF;
+ IF public.commerce_refund_review_version(r,p) IS DISTINCT FROM p_version THEN
+   RAISE EXCEPTION 'Refund terms changed. Reopen the refund before approving it.' USING ERRCODE='TP409';
+ END IF;
+ IF r.status='initiated' THEN
+   IF p.provider<>'razorpay' OR p.provider_payment_id IS NULL OR p.status NOT IN ('captured','partially_refunded')
+      OR p.currency IS DISTINCT FROM r.currency OR r.amount_minor>p.amount_minor-p.refunded_minor
+   THEN RAISE EXCEPTION 'Refund requires payment reconciliation before approval' USING ERRCODE='TP409'; END IF;
+   UPDATE public.refunds SET status='processing',initiated_by=p_actor,approved_provider_payment_id=p.provider_payment_id
+    WHERE id=p_refund;
+   INSERT INTO public.background_jobs(job_type,payload) VALUES('commerce.refund',jsonb_build_object('refundId',p_refund));
+   PERFORM public.identity_audit(p_actor,'commerce.refund.approved','refund',p_refund,p_request,
+    jsonb_build_object('reason',p_reason,'reviewVersion',p_version,'amountMinor',r.amount_minor::text,'currency',r.currency));
+ END IF;
+ RETURN jsonb_build_object('id',p_refund,'status',CASE WHEN r.status='initiated' THEN 'processing' ELSE r.status END);
+END $$;
+
+CREATE OR REPLACE FUNCTION public.commerce_refund_job(p_id uuid) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE refund public.refunds; payment public.payments;
+BEGIN
+ SELECT * INTO refund FROM public.refunds WHERE id=p_id AND status='processing' AND commerce_key IS NOT NULL;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO payment FROM public.payments WHERE id=refund.payment_id;
+ IF payment.provider IS DISTINCT FROM 'razorpay' OR refund.approved_provider_payment_id IS NULL
+    OR refund.approved_provider_payment_id IS DISTINCT FROM payment.provider_payment_id
+    OR refund.currency IS DISTINCT FROM payment.currency
+ THEN RAISE EXCEPTION 'Refund payment reference requires reconciliation' USING ERRCODE='TP409'; END IF;
+ RETURN jsonb_build_object('id',refund.id,'providerRefundId',refund.provider_refund_id,
+  'providerPaymentId',refund.approved_provider_payment_id,'amountMinor',refund.amount_minor::text,'currency',refund.currency);
+END $$;
+
+REVOKE ALL ON FUNCTION public.commerce_refund_review_version(public.refunds,public.payments),
+ public.commerce_protect_refund_terms(),public.commerce_approve_refund(uuid,uuid,text,text,text) FROM PUBLIC,anon,authenticated;
+DO $$ BEGIN
+ IF EXISTS (SELECT FROM pg_roles WHERE rolname='tailorpath_api') THEN
+   GRANT EXECUTE ON FUNCTION public.commerce_refund_review_version(public.refunds,public.payments),
+    public.commerce_approve_refund(uuid,uuid,text,text,text) TO tailorpath_api;
+ END IF;
+END $$;
+-- <<< END MIGRATION: 0065_refund_approval_terms.sql
+
+-- >>> BEGIN MIGRATION: 0066_seller_fulfillment_continuity.sql
+-- Commercial verification gates new sales. Active assigned staff can finish existing orders after verification is restricted.
+CREATE OR REPLACE FUNCTION public.market_vendor(p_actor uuid,p_org uuid,p_permission text)
+RETURNS uuid LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+DECLARE seller uuid;
+BEGIN
+ IF p_org IS NULL OR NOT public.identity_org_permission(p_actor,p_org,p_permission) THEN RAISE insufficient_privilege; END IF;
+ SELECT v.id INTO seller FROM public.vendors v JOIN public.organizations o ON o.id=v.organization_id
+ WHERE o.id=p_org AND o.is_active AND (
+  (p_permission='commerce.fulfill' AND o.verification_status IN ('approved','suspended','reverification_required')
+    AND v.verification_status IN ('approved','suspended','reverification_required'))
+  OR (o.verification_status='approved' AND v.is_active AND v.verification_status='approved')
+ ) FOR SHARE OF v,o;
+ IF NOT FOUND THEN RAISE insufficient_privilege; END IF;
+ RETURN seller;
+END $$;
+
+INSERT INTO public.permissions(code,domain,description) VALUES
+ ('partners.review','partners','Read the submitted application queue'),
+ ('partners.documents.read','partners','Open private partner verification evidence')
+ON CONFLICT (code) DO NOTHING;
+
+-- Preserve access for the existing, explicitly approved partner reviewers.
+INSERT INTO public.role_permissions(role_id,permission_id)
+ SELECT rp.role_id,p.id FROM public.role_permissions rp
+ JOIN public.permissions previous ON previous.id=rp.permission_id AND previous.code='partners.approve'
+ JOIN public.roles r ON r.id=rp.role_id AND r.scope='platform_ops'
+ CROSS JOIN public.permissions p
+ WHERE p.code IN ('partners.review','partners.documents.read')
+ON CONFLICT DO NOTHING;
+-- <<< END MIGRATION: 0066_seller_fulfillment_continuity.sql
+
+-- >>> BEGIN MIGRATION: 0067_direct_data_api_boundaries.sql
+-- Legacy Supabase projects can grant access to newly created public objects by default.
+-- Express owns domain authorization. Preserve only the existing direct read and RLS helper grants.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated;
+
+DO $$
+DECLARE
+  object record;
+  server_role text;
+BEGIN
+  -- Preserve server-side access to helpers that previously inherited PUBLIC EXECUTE.
+  FOREACH server_role IN ARRAY ARRAY['tailorpath_api','tailorpath_worker'] LOOP
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname=server_role) THEN
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.generate_business_code(text),
+        public.geo_distance_meters(double precision,double precision,double precision,double precision),
+        public.app_current_user_id(),public.market_category_is_public(uuid) TO %I',server_role);
+    END IF;
+  END LOOP;
+
+  FOR object IN
+    SELECT c.relname,c.relkind
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S','f')
+      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.deptype='e')
+  LOOP
+    EXECUTE format('REVOKE ALL ON %s public.%I FROM PUBLIC, anon, authenticated',
+      CASE WHEN object.relkind='S' THEN 'SEQUENCE' ELSE 'TABLE' END,object.relname);
+  END LOOP;
+
+  FOR object IN
+    SELECT p.proname,pg_get_function_identity_arguments(p.oid) AS arguments
+    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='public'
+      AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')
+  LOOP
+    EXECUTE format('REVOKE EXECUTE ON ROUTINE public.%I(%s) FROM PUBLIC, anon, authenticated',object.proname,object.arguments);
+  END LOOP;
+END $$;
+
+GRANT SELECT ON public.garment_types,public.pattern_parameters,public.pattern_templates,
+ public.service_categories,public.service_price_rules,public.services TO anon,authenticated;
+GRANT SELECT ON public.conversation_participants,public.conversations,public.messages,
+ public.notifications,public.order_items,public.orders,public.vendor_orders TO authenticated;
+GRANT SELECT (id,category_id,brand_id,slug,title,moderation_status,deleted_at) ON public.products TO anon,authenticated;
+GRANT SELECT (id,product_id,title,is_active) ON public.product_variants TO anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.market_category_is_public(uuid) TO anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.app_current_user_id(),public.app_has_role(uuid,text),
+ public.app_is_org_member(uuid,uuid) TO authenticated;
+-- <<< END MIGRATION: 0067_direct_data_api_boundaries.sql
+
+-- >>> BEGIN MIGRATION: 0068_background_job_lease_index.sql
+-- Keep lease recovery bounded even when the completed-job history is large.
+CREATE INDEX IF NOT EXISTS idx_background_jobs_running_lease
+  ON public.background_jobs (locked_at)
+  WHERE status = 'running';
+-- <<< END MIGRATION: 0068_background_job_lease_index.sql

@@ -15,8 +15,7 @@ export function requirePermission(permissionCode: string) {
       next(new UnauthorizedError());
       return;
     }
-    const isSuperAdmin = req.auth.roles.includes('super_admin');
-    if (isSuperAdmin || req.auth.permissions.includes(permissionCode)) {
+    if (req.auth.permissions.includes(permissionCode)) {
       next();
       return;
     }

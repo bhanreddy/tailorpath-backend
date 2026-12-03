@@ -54,14 +54,14 @@ const TEMPLATE_CATALOG = [
     name: 'Princess Cut Saree Blouse',
     garmentCategory: 'blouse',
     formulaSpecVersion: 'tp-blouse-1.0.0',
-    verificationStatus: 'verified' as const,
+    verificationStatus: 'experimental' as const,
   },
   {
     code: 'straight_kurti_v1',
     name: 'Straight Cut Kurti',
     garmentCategory: 'kurti',
     formulaSpecVersion: 'tp-kurti-1.0.0',
-    verificationStatus: 'verified' as const,
+    verificationStatus: 'experimental' as const,
   },
   {
     code: 'classic_shirt_v1',

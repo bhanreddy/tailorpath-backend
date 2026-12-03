@@ -1,0 +1,44 @@
+Administrative session HTTP latency on the disposable local database, 25 sequential calls: { medianMs: 4.07, p95Ms: 4.42 }
+Administrative identity, permission revocation, scoped resources, field masking, maker-checker, concurrent retries, and audit protection passed.
+{"concurrentAdjustments":12,"accepted":4,"insufficientStock":8,"identicalReplays":8,"transferPairs":8,"physicalAfter":"28"}
+{"scenario":"exact model","products":20004,"medianMs":2.438,"maxMs":2.959,"searchIndexInPlan":true}
+{"scenario":"combined category, price and stock","products":20004,"medianMs":74.843,"maxMs":75.075,"searchIndexInPlan":true}
+{"scenario":"category browse","products":20004,"medianMs":13.189,"maxMs":13.299,"searchIndexInPlan":false}
+{"case":"last unit / separate sessions","buyers":2,"ordersCreated":1,"rejection":"TP411","remainingSellable":"0","elapsedMs":16.15}
+{"case":"expired hold / concurrent capture replay","lateDeliveries":8,"status":"cancelled","state":"reconciliation","refunds":1,"active":0,"captures":1}
+{"case":"refund approval binding, provider timeout recovery and repeated partial refunds","requests":3,"booked":2,"replaysPerRefund":4,"refunded_minor":"33600","status":"partially_refunded"}
+PASS: restricted seller withheld from new sales, authorized seller could pack an existing order, and reverification restored ordinary access.
+{"case":"invoice, COD remittance and settlement","pdfBytes":2563,"immutableInvoice":true,"acceptedIndependentApprovals":2,"netAllocationBalanced":true,"settlementState":"approved"}
+{"case":"fractional replacement and credit note","stockDeducted":"0.25","dispatchReplays":2,"creditMinor":"4625"}
+{"case":"last coupon use and changed cart","simultaneousQuotes":2,"couponHolds":1,"changedCart":"rejected"}
+{"case":"direct authenticated SQL","checkoutRows":"permission denied","forgedCapture":"permission denied"}
+{"case":"overlapping starts and concurrent acceptance","requests":2,"holds":1,"accepted":1,"elapsedMs":14.63}
+{"case":"quote integrity, stocks, arrival, payment and warranty","captureReplays":8,"ledgerGroups":1,"quoteTampering":"rejected","unavailablePart":"approval rejected","installedStock":"committed once","arrivalReplay":"rejected","warrantyVisitCharge":0,"pdfBytes":2404,"technicianPayableMinor":"15397","settlementState":"approved"}
+{"case":"no-show and rescheduling","prematureReport":"rejected","oldVisit":"no_show","newVisit":"offered"}
+{"case":"disputed service refund","refundMinor":"900","dispute":"resolved_refund","settlement":"on_hold"}
+{"case":"late payment and direct table security","lateCaptureReplays":6,"refundRequests":1,"booking":"cancelled","directDataAndFunction":"denied"}
+{"case":"garment contention","requests":2,"accepted":1,"stale":1,"elapsedMs":2.87}
+{"case":"retry-safe drafts, private documents and delivered marketplace reception","draftSubmissions":6,"orders":1,"independentGarments":5,"pdfBytes":2145,"receivingRequests":6,"receiptCount":1,"onHandMeters":1.5}
+{"case":"walk-in adjustment vs online pickup","winners":1,"elapsedMs":14.914874999999938}
+{"case":"pickup code replay and payment ledger","successfulCollections":1,"providerCaptureReplays":4,"ledgerCaptures":1,"inventoryCommits":1}
+{"case":"uncollected pickup expiration and replay","refunds":1,"reservationsReleased":1}
+{"case":"store-managed delivery","rejectedMissingPackage":true,"rejectedChangedTariff":true,"rejectedExpiredQuote":true,"customerConfirmed":true,"shipmentCount":1}
+{"case":"scheduled pickup capacity and rescheduling","simultaneousQuotes":2,"firstWindowWinners":1,"stockHoldPreserved":true}
+{"case":"competing quotation acceptance and replay","parallelOffers":2,"additionalReplays":4,"erpOrders":1,"garments":2,"losingStudioReferenceAccess":false}
+{"case":"garment measurements and appointment race","authorizedStudioOnly":true,"revoked":true,"immutableSnapshot":true,"appointmentWinners":1}
+{"case":"fabric custody","auditedStages":4,"customerCustodyReceipts":1,"addressReleased":true}
+{"case":"partial garment delivery and content controls","partial":true,"alterationCases":1,"prematureReviewRejected":true,"unauthorizedPortfolioApprovalRejected":true}
+{"case":"geography, hours, branch isolation and Data API grants","postgresVersion":"17.12","postgis":false}
+{"case":"concurrent upload, event and reconciliation","requests":8,"provisioned":1,"eventJobs":1,"processingCommits":1}
+{"case":"real checkout, partial refund replay, paused offer and takedown","attributionRecords":1,"refundedMinor":"458500","remainingMinor":"1375500"}
+PASS: signed event retries created one job, one purchase record and one source per mapped benefit.
+{"case":"local PostgreSQL entitlement lookup with fixture data","samples":60,"p50Ms":0.33,"p95Ms":0.399}
+PASS: cross-account restoration denied for transferred ownership and duplicate store transaction.
+PASS: a pending purchase stays locked and can be recovered after the provider reports ownership.
+PASS: expiration, renewal, stale-state rejection, organization removal and duplicate refund reconciliation.
+PASS: direct Storage and PostgREST roles denied, snapshot writes segregated, concurrent sweeps queue once.
+PASS: verified institutional onboarding, tenant and department boundaries, capped independent approvals, revision history, budget contention and idempotent reservation release.
+PASS: restricted RFQ visibility, sealed competing bids, private clarification, immutable amendments, late submission denial and concurrent multi-supplier awards totaling 2,000 units.
+PASS: exact price and size snapshots, independent PO approval, scoped supplier acknowledgement, and rejected-sample gating across resubmission.
+PASS: aggregate size CSV dry run, duplicate and formula-label rejection, exact quantities and idempotent versioned import.
+{"workload":"localhost RFQ comparison and PO detail, fixture data","samples":40,"p50Ms":3.172,"p95Ms":3.445}

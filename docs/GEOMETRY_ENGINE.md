@@ -1,0 +1,14 @@
+# Geometry engine
+
+`geometry.ts`, `curves.ts` and `polygons.ts` hold the standalone computational geometry primitives. A contour is a closed sequence of native line, quadratic, cubic or arc objects. Compound paths can contain multiple contours. Template pieces retain stable edge IDs for sewing semantics.
+
+- Vectors and affine operations cover projection, interpolation, distance, signed angle, normal construction, translation, rotation, reflection and inversion. Optional scaling lives in the explicit affine API. Near-parallel and collinear intersections have distinct results. A zero-length segment behaves as a point.
+- Béziers use de Casteljau evaluation and splitting. Derivatives expose endpoint tangents. The curve-length calculation divides its 0.02 mm error budget across subdivisions using the chord as a lower bound and the control polygon as an upper bound. Circular arc length follows radius times absolute sweep.
+- Adaptive flattening accepts a chord when both control-point distance and control-polygon excess are bounded. The default chord tolerance is 0.02 mm. Reversed collinear control polygons are subdivided. Curve bounds pad the sampled bounds by that tolerance.
+- Curve intersection is an approximation based on flattened transverse crossings. Tangency, coincidence and exact root solving require a separate solver. Nearest-point search narrows candidate subintervals and can be ambiguous around high-curvature near ties.
+- Simple polygon operations cover signed area, point location, segment containment, boundary distance and clipping. Clipping decomposes simple rings into ears and intersects convex triangles. It returns disjoint positive-area cells. General union, holes and stitched Boolean boundaries remain open.
+- Limits include 512 vertices per validated polygon, 2,048 chords per curve and 65,536 polygon clip comparisons. A rejected contour returns a structured error such as `SELF_INTERSECTION`, `DEGENERATE_GEOMETRY` or `RESOURCE_LIMIT`.
+
+## Dependency evaluation
+
+The current simple-contour operations fit a bounded pure TypeScript implementation with zero additional dependencies across Metro and Node. `polygon-clipping` ships MIT-licensed JS and TypeScript declarations. Upstream documents its sweep-line approach and publishes tests, and the release record was last updated in December 2023. `polyclip-ts` offers a TypeScript fork with general polygon and multipolygon Booleans. The Clipper2 TypeScript port lists the Boost Software License and supports offsetting. These candidates need native bundle, tolerance and representative contour tests before adoption. [polygon-clipping package](https://github.com/mfogel/polygon-clipping/blob/main/package.json), [release history](https://github.com/mfogel/polygon-clipping/blob/main/CHANGELOG.md), [polyclip-ts](https://github.com/luizbarboza/polyclip-ts), [Clipper2 TypeScript port](https://github.com/countertype/clipper2-ts/blob/main/package.json).

@@ -31,9 +31,29 @@ describe('Durable Background Jobs & Transactional Outbox', () => {
     const afterFail = await ctx.db.query<{ status: string }>('SELECT status FROM public.background_jobs WHERE id = $1', [jobId]);
     expect(afterFail.rows[0]?.status).toBe('retry');
 
-    await completeJob(ctx.db, jobId);
+    await ctx.db.query('UPDATE public.background_jobs SET run_after=now() WHERE id=$1', [jobId]);
+    const retried = await claimNextJob(ctx.db, 'worker-test-2');
+    expect(retried).toMatchObject({ id: jobId, attempts: 2 });
+    expect(await completeJob(ctx.db, retried!)).toBe(true);
     const afterDone = await ctx.db.query<{ status: string }>('SELECT status FROM public.background_jobs WHERE id = $1', [jobId]);
     expect(afterDone.rows[0]?.status).toBe('completed');
+  });
+
+  it('leaves a reclaimed job under its new lease and dead-letters a lost final attempt', async () => {
+    const jobId = await enqueueJob(ctx.db, { jobType: 'test.lease', payload: {}, maxAttempts: 2 });
+    const first = (await claimNextJob(ctx.db, 'worker-restarted'))!;
+    const expire = () => ctx.db.query("UPDATE public.background_jobs SET locked_at=now()-interval '11 minutes' WHERE id=$1", [jobId]);
+    await expire();
+    const second = await claimNextJob(ctx.db, 'worker-restarted');
+    expect(second).toMatchObject({ id: jobId, attempts: 2 });
+    expect(await completeJob(ctx.db, first)).toBe(false);
+    expect(await failJob(ctx.db, first, 'Expired worker')).toBe(false);
+
+    await expire();
+    expect(await claimNextJob(ctx.db, 'worker-next')).toBeNull();
+    const { rows } = await ctx.db.query('SELECT status,attempts,locked_by FROM public.background_jobs WHERE id=$1', [jobId]);
+    expect(rows).toEqual([{ status: 'dead_letter', attempts: 2, locked_by: null }]);
+    expect(await completeJob(ctx.db, second!)).toBe(false);
   });
 
   it('executes registered handlers cleanly via runWorkerTick outside the claim transaction', async () => {

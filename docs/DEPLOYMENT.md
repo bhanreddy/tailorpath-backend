@@ -92,3 +92,33 @@ pnpm ios          # Runs Expo dev client on iOS Simulator (requires Xcode)
   2. Migrations reviewed & tested on staging snapshot.
   3. Deploy additive DB migrations -> deploy new API + Worker -> verify `/ready` -> release mobile binary / OTA update (`eas update` only for JS-only compatible changes).
 - **Rollback Strategy:** Stateless API containers roll back immediately to the prior image tag; DB schema uses backward-compatible additive migrations so prior API versions remain operational while forward-fix SQL patches are authored.
+
+## Phase 13 verified build procedure
+
+These commands target the sibling repositories and a disposable loopback PostgreSQL instance. Node 24.18.0 and pnpm 11.21.0 were used. Use environment templates, isolated CI database credentials and public Expo test configuration. Staging and live provider accounts need independent secrets and data.
+
+```bash
+pnpm --dir backend install --frozen-lockfile
+pnpm --dir frontend install --frozen-lockfile
+pnpm --dir backend db:build-schema --check
+pnpm --dir backend openapi:export --check
+pnpm --dir backend cad:check
+pnpm --dir frontend typegen --check
+pnpm --dir backend lint
+pnpm --dir backend typecheck
+pnpm --dir backend test
+pnpm --dir frontend lint
+pnpm --dir frontend typecheck
+pnpm --dir frontend test --runInBand --no-watchman
+pnpm --dir backend build
+EXPO_NO_DOTENV=1 pnpm --dir frontend exec expo export --platform all
+```
+
+For native PostgreSQL verification use `TAILORPATH_TEST_DATABASE_URL` with [the runner](../scripts/verify-postgres.mjs). The separate GitHub workflows build and upload CI artifacts identified by their source SHA. The cross-repository CAD and TypeScript contract commands above remain required for a paired release. Both workflows passed actionlint locally and contain only verification and build jobs.
+
+## Phase 14 handoff requirements
+
+- The read-only staging check identified PostgreSQL 17.12 and an earlier schema. Use a recoverable rehearsal before applying ordered migrations. Migration `0067` changes client/default application grants under the migration owner. Inspect actual direct grants, roles, views, Realtime and managed Storage after applying it. Migration `0068` builds a partial index and requires a lock window sized against the real job table.
+- Configure `TRUST_PROXY_HOPS` for the verified topology. Block direct paths to a proxy-trusting API. Supply separate API and worker database logins, verified TLS, signing credentials and secret-store values. Leave demo fixtures confined to disposable test databases.
+- Deploy backend and worker from the same verified source. Check liveness, schema compatibility, readiness, role boundaries, queue age and synthetic provider-endpoint receipt. Prepare rollback to a known compatible application build. Treat a database restore and provider replay as a coordinated recovery with finance and platform approval.
+- Signed Android and iOS artifacts, credential and store governance, current policy approval, measured resource sizing, deployed observability, and hosted recovery exercise remain gates. [Release readiness](RELEASE_READINESS.md)

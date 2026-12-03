@@ -4,3 +4,6 @@ allowBuilds:
   protobufjs: false
 minimumReleaseAgeExclude:
   - '@electric-sql/pglite@0.6.1'
+  - cross-spawn@7.1.2
+overrides:
+  cross-spawn@7: 7.1.2

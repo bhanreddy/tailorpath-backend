@@ -68,18 +68,9 @@ Common machine-readable error codes: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `
 | `POST` | `/api/v1/organizations/:orgId/invitations` | Org Owner | Invite staff member with scoped role | Planned (Slice 1) |
 | `GET/POST/PATCH/DELETE` | `/api/v1/addresses` | Auth | Manage delivery/service addresses + PIN code validation | Planned (Slice 1) |
 
-### Marketplace (`/catalog`, `/categories`, `/search`, `/products`, `/wishlist`, `/cart`, `/checkout`, `/orders`, `/shipments`, `/returns`)
-- `GET /categories` — Hierarchical category tree + attributes (`ETag` cached).
-- `GET /products` — Cursor-paginated product listing with category, brand, price range, PIN serviceability, sort filters.
-- `GET /products/:slugOrId` — Canonical product + variants + seller offers + specifications + rating summary.
-- `GET /search/suggestions` — Prefix + trigram search suggestions.
-- `GET/POST/DELETE /wishlist` — Authenticated saved products.
-- `GET/POST/PATCH/DELETE /cart` — Server-validated multi-vendor cart with live price/stock/MOQ checks.
-- `POST /checkout/preview` — Calculates item subtotals, coupons, shipping, CGST/SGST/IGST, and delivery windows without mutating stock.
-- `POST /checkout/confirm` — Requires `Idempotency-Key`; locks inventory, creates `orders` + `vendor_orders`, creates payment intent.
-- `GET /orders`, `GET /orders/:orderId`, `POST /orders/:orderId/cancel`, `GET /orders/:orderId/invoice` — Order lifecycle & signed invoice URL.
-- `GET /shipments/:shipmentId/tracking` — Aggregated logistics tracking events.
-- `POST /returns`, `GET /returns/:returnId` — Return request & status tracking.
+### Marketplace and future checkout
+
+The current endpoints are documented under [Phase 03 marketplace API](#phase-03-marketplace-api). Planned checkout and order routes include `/cart`, `/checkout/preview`, `/checkout/confirm`, `/orders`, `/shipments` and `/returns`.
 
 ### Services & Technicians (`/services`, `/technicians`, `/bookings`, `/quotes`)
 - `GET /services/categories`, `GET /services` — Service catalog with dynamic `service_price_rules` inspection fee.
@@ -135,3 +126,107 @@ The generated [OpenAPI document](../openapi.json) is the route inventory and req
 - `/public/products`, `/public/service-categories`, `/public/stores` and `/public/tutorials` support unauthenticated discovery. Visibility is based on publication and activity checks.
 
 Examples: an address default change sends `{"use":"service"}` to `PATCH /addresses/{id}/default`. A correction decision sends `{"action":"request_changes","reason":"Add supported service areas"}` to `POST /admin/partner-applications/{id}/review`.
+
+## Phase 03 marketplace API
+
+All routes below are relative to `/api/v1`. Responses use the existing `data` and `requestId` envelope. The generated [OpenAPI document](../openapi.json) lists registered request and response schemas.
+
+- Public discovery includes `GET /catalog/home`, `/categories`, `/categories/{slug}`, `/brands`, `/products`, product detail and its `/variants`, `/offers` and `/related` routes, `/collections`, `/stores`, `/search`, `/search/suggestions` and `/search/filters`. Search accepts `q`, `category`, JSON-encoded `filters`, `sort`, `limit` and an opaque `cursor`.
+- `GET /offers/{id}/quote?quantity=1.25` returns exact monetary and quantity strings. `GET /catalog/images/{id}?size=thumb` redirects to approved media with a short-lived URL.
+- Authenticated customers use `/wishlist`, `/wishlist/items`, `/wishlist/merge` and `/recently-viewed`. A signed-in request uses the verified account identity.
+- Seller requests include the authorized `X-Organization-Id`. Use `/partner/catalog`, `/partner/products`, `/partner/offers`, `/partner/collections`, `/partner/inventory` and the `/partner/catalog/imports` endpoints. Stock mutations and CSV queue requests require a UUID `Idempotency-Key`.
+- Admin endpoints require `marketplace.manage`. `/admin/catalog` includes product reviews, media, offer moderation, inventory oversight and audit history. Related admin routes manage categories, brands, attributes, local stores, search synonyms, collections, banners and homepage placement.
+
+Two examples of recovery behavior are HTTP 409 for an older draft revision and HTTP 409 with `INSUFFICIENT_STOCK` for a transfer that exceeds current sellable stock. A retry of a committed transfer with the same key and body returns the original result.
+
+## Phase 04 commerce
+
+OpenAPI carries the exact method, path, authorization and request schemas. Routes below use `/api/v1`. Monetary values are minor-unit strings. Quantities remain decimal strings through customer and vendor projections. Relevant cart and checkout commands require UUID `Idempotency-Key` headers.
+
+- Cart and checkout use `/cart`, `/cart/items`, `/cart/merge`, `/cart/coupon`, `/checkout`, `/checkout/{id}`, `/checkout/{id}/confirm` and payment verification.
+- Customer orders use `/orders`, `/orders/{id}`, cancellation, reorder, returns, reviews, support and document metadata. Ready documents use `/commerce/documents/{id}/download`.
+- The signed provider inbox is `POST /webhooks/razorpay`. Seller operations use `/partner/orders`, `/partner/returns` and `/partner/settlements`.
+- Platform operations use `/admin/orders`, `/admin/vendor-orders/{id}/*`, `/admin/promotions`, `/admin/delivery-rates`, `/admin/returns`, `/admin/payments`, `/admin/refunds` and `/admin/reconciliation`. Finance commands add issuer, invoice, credit note, COD remittance, commission rules and settlement approval.
+
+## Phase 05 services
+
+All paths use the existing `/api/v1` prefix and response envelope. Service discovery is public. Owned machines, scheduling, repair work and evidence require a signed-in actor. Booking creation, quote submission and exact approval, dispute creation and warranty actions use UUID `Idempotency-Key` headers.
+
+- Discovery uses `/services/categories`, `/services/catalog`, `/services/catalog/{id}`, `/services/machine-models`, `/services/technicians` and `/services/capabilities`.
+- Customer APIs use `/services/machines`, `/services/catalog/{id}/appointments`, `/services/bookings` and booking subpaths for actions, arrival codes, quote responses, payment verification, warranty, work confirmation, evidence and report downloads.
+- Technician APIs use `/technician/jobs`, `/technician/calendar` and `/technician/earnings`. Job subpaths expose assigned inspection, compatible parts, quotation, arrival and work commands.
+- Administration uses `/admin/service-bookings`, `/admin/service-configuration`, `/admin/service-disputes`, `/admin/service-warranty`, `/admin/service-commission-rules` and `/admin/service-settlements`. Support and analytics use `/admin/service-support` and `/admin/service-metrics`. Customers open booking-linked tickets and read replies through `/services/support/{id}/messages`. Permissions and exact schemas are in [OpenAPI](../openapi.json).
+
+## Phase 06 Tailor Studio
+
+Authenticated `/api/v1/studio/*` requests require the X-Organization-Id header for an approved, active tailoring organization. Responses are private and include the standard request identifier. Create and update operations exposing Idempotency-Key in [OpenAPI](../openapi.json) require a UUID. The exact request can be replayed in the selected workspace, including after a lost response. Versions are required on customer edits, measurement changes, appointment status changes and production updates.
+
+- Workspace operations use `/studio/workspace`, `/studio/dashboard` and `/studio/alerts`.
+- Customer and measurement operations use `/studio/customers`, nested `/activity`, `/measurements` and `/versions`, `/studio/templates` and `/studio/garments`.
+- Order operations use `/studio/orders`, `/studio/orders/{id}/confirm`, nested `/quotes`, and garment `/stage`, `/assignment` and `/cad-context`.
+- Calendar, workforce and designs use `/studio/appointments`, `/studio/staff`, `/studio/staff/members` and `/studio/designs`. Authorized design uploads and reads use `/studio/designs/{id}/reference`. A pinned reference can be read through the garment's `/design-reference` route.
+- Materials use `/studio/stock`, stock `/movements`, `/studio/procurement` and the order's `/custody`.
+- Finance uses `/studio/prices`, `/studio/finance`, `/studio/expenses`, and nested order `/receipts`, `/documents` and document `/download`.
+- The guest projection `/public/tailors/{id}` accepts an organization UUID and requires explicit publication.
+
+See [Studio architecture](TAILOR_STUDIO_ARCHITECTURE.md) and [finance](STUDIO_FINANCE.md) for security and calculation details.
+
+## Phase 08 hyperlocal and tailoring
+
+The generated OpenAPI 3.1 document lists request schemas and authentication for all Phase 08 routes. The API envelope and errors follow the same rules as other v1 endpoints. Cursor pagination uses bounded page sizes. The location, stock availability, signed-download and authenticated endpoints specify private or no-store caching where applicable.
+
+- Guest geography and branch browsing uses `GET /locations/search`, `GET /locations/capabilities`, and `POST /locations/{autocomplete,geocode,reverse-geocode,route,serviceability}`. A store directory example is `GET /stores/nearby?pin=500003&limit=20`. A geographic example is `GET /stores/nearby?lat=17.438&lng=78.498&radiusKm=10`.
+- Branch storefronts expose `GET /stores/:id`, `GET /stores/:id/products` and `GET /stores/:id/availability?productId=...`. A store-scoped product offer list uses `GET /products/:id/offers?storeId=...`.
+- Authenticated checkout creates a quote with `POST /checkout/pickup` or `POST /delivery/quotes` and confirms through `POST /checkout/:id/confirm`. Checkout writes use a UUID `Idempotency-Key`. Codes are issued through `POST /pickup/reservations/:id/code` and verified by the assigned seller through `POST /pickup/reservations/:id/verify`.
+- Tailor discovery uses `GET /tailors/nearby` and `GET /tailors/:id/{portfolio,services,reviews}`. Customer routes under `/tailoring/requests` and `/tailoring/bookings` cover draft persistence, media, quote decisions, documents, measurements, fabric pickup, reviews and alteration cases.
+- Seller and Studio operations extend `/partner/stores`, `/partner/orders` and `/studio/marketplace`. Admin operations extend `/admin/stores`, `/admin/hyperlocal-orders`, `/admin/tailoring-requests`, `/admin/tailoring-disputes` and `/admin/tailoring-content`.
+
+[OpenAPI contract](../openapi.json).
+
+## Phase 09 media, community and referrals
+
+- Public and optionally authenticated reads include /videos/feed, /videos/search, /videos/:id, /videos/:id/playback, /videos/:id/comments, /videos/:id/products, /videos/:id/references and /creators/:slug. The signed and personalized responses are private and do not allow caching.
+- Authenticated workflows include /videos/following, /videos/saved, /videos/preferences, /videos/history, engagement commands, watch progress, video reports and creator relationship controls. Anonymous Following and Saved responses are empty.
+- Creator routes under /creator/profile and /creator/videos cover editing, upload sessions, preview, submission, unpublishing, product and business references, and aggregate analytics. Mutations that create or publish accept an Idempotency-Key UUID.
+- Media provider events use /webhooks/media-provider. Review and media job lists are under /admin/content/reviews, /admin/content-reports and /admin/media/jobs. Moderators can requeue a dead-letter video job using POST /admin/media/jobs/:id/retry.
+- The OpenAPI spec covers route parameters, authentication mode and request bodies. Feed cursors are opaque strings bound to viewer and filters.
+
+## Phase 10A digital billing
+
+All paths use the `/api/v1` prefix. Digital account requests require the verified Supabase session and return private, no-store responses. The account, provider project and environment come from server context.
+
+- `GET /digital/products/:id?channel=ios&country=IN` returns product metadata and a verified store configuration or `offer: null`. The product can be known without a purchasable SKU. The web channel returns an empty offer.
+- `POST /digital/billing/session` accepts `{}` and returns the authenticated learner’s stable `appUserId`.
+- `POST /digital/purchases/verify` and `POST /digital/purchases/restore` accept `{}` and return HTTP 202 with `state: pending_verification` and a `queued` flag. Immediate repeat requests can reuse the pending refresh. Clients cannot send a success flag, transaction owner or store receipt.
+- `GET /digital/purchases`, `GET /digital/subscriptions` and `GET /digital/entitlements` use `limit` and `cursor`. Entitlements also accept `resourceId`. Each returned source has its own `active` flag, status and expiry. Check effective eligibility before access.
+- `POST /webhooks/revenuecat` takes a raw RevenueCat JSON event and the `X-RevenueCat-Webhook-Signature` HMAC header. An accepted event returns HTTP 202. An invalid signature or timestamp returns HTTP 401. The worker verifies current ownership and status through RevenueCat REST before changing any entitlement.
+
+[Generated OpenAPI](../openapi.json) · [Billing setup](DIGITAL_BILLING.md)
+
+## Phase 11 institutional commerce
+
+Requests use `/api/v1`, a verified Supabase session and the authorized `X-Organization-Id`. Operations marked in [OpenAPI](../openapi.json) require a UUID `Idempotency-Key`. Private lists use `limit` and `cursor`. Currency values are INR minor-unit strings and sourced quantities can carry three decimal places.
+
+- Institutional onboarding uses `/organizations` with type `institution` and a scoped `/partner/applications` record of the same type.
+- `/b2b/dashboard`, `/b2b/profile`, `/b2b/units`, `/b2b/departments`, `/b2b/role-assignments`, `/b2b/budgets` and `/b2b/approval-policies` cover configuration and scoped reads.
+- `/b2b/requisitions` and its detail, submit, withdraw and size import endpoints manage revisioned requests. `/b2b/approvals/:id/approve`, `/reject` and `/request_changes` decide exact approval steps.
+- `/b2b/rfqs` manages approved sourcing, publication, version amendments, sealed comparisons, bilateral threads and allocations. `/partner/b2b/opportunities`, `/partner/b2b/rfqs/:id` and `/partner/b2b/quotations/:id` expose eligible supplier scope.
+- `/b2b/purchase-orders` and its submit, approve and issue commands manage commercial snapshots. `/partner/b2b/purchase-orders/:id/acknowledge` is supplier scoped.
+- `/b2b/samples` requests a pinned sample. `/partner/b2b/samples/:id/submit` records a physical submission. `/b2b/samples/:id/inspect` and `/review` record the human inspection lifecycle.
+
+[Phase 11 implementation report](PHASE_11_IMPLEMENTATION_REPORT.md)
+
+## Phase 12A administrative foundation
+
+All paths below use the existing `/api/v1` prefix and standard data and error envelopes. Privileged reads require a verified TOTP factor and AAL2 token. Writes and sensitive reads need a TOTP verification in the previous five minutes. Missing or stale assurance produces `ADMIN_MFA_REQUIRED` or `ADMIN_STEP_UP_REQUIRED`. Expired, suspended, and administratively revoked sessions produce `ADMIN_SESSION_INACTIVE`.
+
+- `GET /admin/security/session` returns the session start, administrative expiration, step-up expiration, and active platform-wide permission codes.
+- `POST /admin/security/session/revoke` accepts a reason and ends privileged access for the current session.
+- `GET /admin/security/organizations/:id` returns a minimal scoped summary. An out-of-scope identifier returns 404.
+- `GET /admin/security/role-changes` returns a cursor-paginated list. Requesters see their own requests. Reviewers and executors see the operational queue.
+- `POST /admin/security/role-changes` requires an `Idempotency-Key` and accepts a target account, role, operation, reason, and organization identifier when the role is organization-scoped.
+- `POST /admin/security/role-changes/:id/transition` accepts an action and reason.
+- `GET /admin/security/audit` projects governance events and supports pagination and exact `entityId` filtering.
+- `GET /admin/users` masks contact data without `users.sensitive.read`. Searching email requires that same permission. Search accepts literal strings of three to 120 characters.
+- `GET /admin/refunds` includes `providerPaymentId` and `reviewVersion`. `POST /admin/refunds/:id/approve` requires the reviewed version in the request body.
+- `GET /auth/workspaces` reports `fulfillmentOnly` on restricted seller workspaces with existing fulfillment authority.

@@ -17,7 +17,6 @@ const ReadyDataSchema = z.object({
   database: z.object({
     connected: z.boolean(),
     latencyMs: z.number().optional(),
-    error: z.string().optional(),
   }),
 });
 
@@ -52,6 +51,7 @@ openApiRegistry.registerPath({
     },
     503: {
       description: 'Database unavailable',
+      content: { 'application/json': { schema: z.object({ data: ReadyDataSchema, requestId: z.string() }) } },
     },
   },
 });
@@ -82,7 +82,7 @@ export function createHealthRouter(dbOverride?: DatabaseClient | null): Router {
   });
 
   router.get('/ready', async (req: Request, res: Response) => {
-    const dbStatus = await checkDatabaseReadiness(dbOverride ?? undefined);
+    const dbStatus = await checkDatabaseReadiness(dbOverride);
     const ready = dbStatus.connected;
     sendSuccess(
       req,

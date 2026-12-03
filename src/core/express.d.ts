@@ -12,6 +12,9 @@ export interface AuthContext {
   }>;
   activeOrganizationId?: string;
   tokenExpiresAt?: number;
+  sessionId?: string;
+  assuranceLevel?: 'aal1' | 'aal2';
+  lastTotpAt?: number;
 }
 
 declare global {

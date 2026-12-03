@@ -1,0 +1,7 @@
+# Media provider integration
+
+Use Cloudflare Stream for direct creator TUS, managed adaptive encoding, signed CDN playback and verified status events. Mux is a viable alternative with its own resumable upload protocol and signed delivery. A self-managed transcoding and CDN stack would require operating encoders, storing renditions and controlling delivery and cleanup. Keep those choices behind the VideoProvider interface. [Cloudflare direct creator uploads](https://developers.cloudflare.com/stream/uploading-videos/direct-creator-uploads/) · [Mux direct upload](https://www.mux.com/docs/guides/upload-files-directly/)
+
+Leave VIDEO_PROVIDER disabled until the API and worker deployments have STREAM_ACCOUNT_ID, STREAM_API_TOKEN, STREAM_DELIVERY_HOST, STREAM_SIGNING_KEY_ID, STREAM_SIGNING_JWK_B64 and STREAM_WEBHOOK_SECRET. STREAM_SIGNING_JWK_B64 must hold a base64-encoded private Stream signing JWK. Configure an appropriately scoped Stream token and subscribe an HTTPS Stream webhook to /api/v1/webhooks/media-provider. Keep credentials server-side and rotate the signing key with overlap for the token lifetime. [Cloudflare secure video delivery](https://developers.cloudflare.com/stream/viewing-videos/securing-your-stream/) · [Cloudflare webhook setup](https://developers.cloudflare.com/stream/manage-video-library/using-webhooks/)
+
+Credentialed upload, encoding, HLS playback, quota alerts and provider deletion must be exercised before production enablement. The injectable local provider exists in test tooling and is independent of production configuration.

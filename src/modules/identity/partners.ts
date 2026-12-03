@@ -23,7 +23,7 @@ export function mountPartnerRoutes(router: Router, db: DatabaseClient | null | u
   route(router, db, { method: 'post', path: '/partner/applications', title: 'Open or resume a partner draft', tag, status: 201,
     body: z.strictObject({ partner_type: partnerType, organization_id: id.nullish(), creation_key: id, data: payloadInput.default({}) }) },
     async ({ db, auth, body, requestId }) => {
-      const scoped = ['tailor_business','boutique','vendor','local_store'].includes(body.partner_type);
+      const scoped = ['tailor_business','boutique','vendor','local_store','institution'].includes(body.partner_type);
       if (scoped !== Boolean(body.organization_id)) throw new ConflictError('Choose a matching organization for this application.');
       return result(db, 'SELECT public.identity_open_application($1,$2,$3,$4,$5,$6) AS data',
         [auth.userId, body.partner_type, body.organization_id ?? null, body.creation_key,
@@ -73,12 +73,12 @@ export function mountPartnerRoutes(router: Router, db: DatabaseClient | null | u
   for (const reviewer of [false, true]) {
     route(router, db, { method: 'post', path: `${reviewer ? '/admin/partner-applications' : '/partner/applications'}/:id/documents/:documentId/access`,
       title: 'Issue a 60-second document link and record the access', tag: reviewer ? 'Administration' : tag,
-      sensitive: true, ...(reviewer ? { permission: 'partners.approve' } : {}), output: z.object({ url: z.url(), expiresIn: z.number() }) },
+      sensitive: true, ...(reviewer ? { permission: 'partners.documents.read' } : {}), output: z.object({ url: z.url(), expiresIn: z.number() }) },
       async ({ db, auth, params, requestId, response }) => {
         const doc = await record(db, `SELECT d.object_path FROM public.verification_documents d JOIN public.verification_requests v ON v.id=d.application_id
           WHERE d.id=$1 AND v.id=$2 AND d.status='available'
             AND ((NOT $4::boolean AND v.applicant_user_id=$3) OR
-             ($4 AND v.applicant_user_id<>$3 AND v.status NOT IN ('draft','withdrawn') AND public.identity_has_permission($3,'partners.approve')))`,
+             ($4 AND v.applicant_user_id<>$3 AND v.status NOT IN ('draft','withdrawn') AND public.admin_has_permission($3,'partners.documents.read')))`,
         [params.documentId, params.id, auth.userId, reviewer]);
         await rows(db, "SELECT public.identity_audit($1,'verification_document.access','verification_document',$2,$3)",
           [auth.userId, params.documentId, requestId]);
@@ -88,12 +88,12 @@ export function mountPartnerRoutes(router: Router, db: DatabaseClient | null | u
   }
 
   route(router, db, { method: 'get', path: '/admin/partner-applications', title: 'Read the application review queue', tag: 'Administration',
-    permission: 'partners.approve', output: pageSchema, query: pagination.extend({ status: applicationStatus.optional() }) },
+    permission: 'partners.review', output: pageSchema, query: pagination.extend({ status: applicationStatus.exclude(['draft','withdrawn']).optional() }) },
     ({ db, query }) => page(db, `SELECT ${projection},v.submitted_payload->>'name' AS name
       FROM public.verification_requests v WHERE ($1::uuid IS NULL OR v.id>$1)
       AND (CASE WHEN $2::text IS NULL THEN status IN ('submitted','under_review','resubmitted') ELSE status=$2 END)
       ORDER BY v.id LIMIT $3`, [query.cursor ?? null, query.status ?? null], query.limit));
-  route(router, db, { method: 'get', path: '/admin/partner-applications/:id', title: 'Read partner application review details and audit timeline', tag: 'Administration', permission: 'partners.approve' },
+  route(router, db, { method: 'get', path: '/admin/partner-applications/:id', title: 'Read partner application review details and audit timeline', tag: 'Administration', permission: 'partners.review', sensitive: true },
     ({ db, params }) => applicationDetail(db, params.id!, null));
   route(router, db, { method: 'post', path: '/admin/partner-applications/:id/review', title: 'Record an application review decision', tag: 'Administration',
     permission: 'partners.approve', body: reviewBody, sensitive: true },

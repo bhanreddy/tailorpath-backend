@@ -1,0 +1,22 @@
+{
+  "dependencyAudit": {
+    "backendKnownAdvisories": 0,
+    "frontendKnownAdvisories": 0
+  },
+  "gitleaks": "8.30.0",
+  "history": {
+    "backend": "initial synthetic fixture",
+    "frontend": "initial public Firebase client config"
+  },
+  "semgrep": {
+    "version": "1.187.0",
+    "rules": 74,
+    "sourceTargets": 370,
+    "findings": 0,
+    "partialParseFiles": [
+      "frontend/app/dev/gallery.tsx",
+      "frontend/src/components/commerce/CommerceComponents.tsx"
+    ]
+  },
+  "actionlint": "1.7.12, both workflow files passed"
+}

@@ -43,7 +43,7 @@ export interface FabricEstimate {
 export interface PatternCalculationOutput {
   templateCode: string;
   formulaSpecVersion: string;
-  verificationStatus: 'verified' | 'experimental' | 'deprecated';
+  verificationStatus: 'experimental' | 'experimental' | 'deprecated';
   experimentalWarning: string | null;
   computedMetricsCm: Record<string, number>;
   pieces: PatternPieceGeometry[];
@@ -273,8 +273,8 @@ export function calculatePrincessBlousePattern(input: PrincessBlouseInput): Patt
   return {
     templateCode: 'princess_blouse_v1',
     formulaSpecVersion: 'tp-blouse-1.0.0',
-    verificationStatus: 'verified',
-    experimentalWarning: null,
+    verificationStatus: 'experimental',
+    experimentalWarning: 'Legacy prototype. Drafting and physical fit require independent review. Do not use for cutting.',
     computedMetricsCm: {
       quarter_bust_with_ease_cm: quarterBustWithEase,
       quarter_waist_cm: quarterWaist,
@@ -350,8 +350,8 @@ export function calculateStraightKurtiPattern(input: z.infer<typeof StraightKurt
   return {
     templateCode: 'straight_kurti_v1',
     formulaSpecVersion: 'tp-kurti-1.0.0',
-    verificationStatus: 'verified',
-    experimentalWarning: null,
+    verificationStatus: 'experimental',
+    experimentalWarning: 'Legacy prototype. Drafting and physical fit require independent review. Do not use for cutting.',
     computedMetricsCm: {
       quarter_bust_with_ease_cm: quarterBust,
       quarter_waist_with_ease_cm: quarterWaist,

@@ -1,0 +1,11 @@
+{"artifact":"svg.svg","bytes":3060,"pages":null,"sheetMm":[325,407]}
+{"artifact":"pdf_full_scale.pdf","bytes":3520,"pages":2,"sheetMm":[327,293]}
+{"artifact":"pdf_a4_tiled.pdf","bytes":5204,"pages":3,"sheetMm":[210,297]}
+{"artifact":"pdf_a3_tiled.pdf","bytes":5210,"pages":3,"sheetMm":[297,420]}
+{"artifact":"pdf_plotter.pdf","bytes":3724,"pages":2,"sheetMm":[610,914]}
+{"widthMm":320,"improve":false,"valid":true,"lengthMm":240,"utilizationPercent":88.92458289930553,"unplaced":0,"candidates":7,"p50ms":0.9877500000000055,"p95ms":2.977624999999989}
+{"widthMm":320,"improve":true,"valid":true,"lengthMm":240,"utilizationPercent":88.92458289930553,"unplaced":0,"candidates":21,"p50ms":1.486332999999945,"p95ms":1.9249999999999545}
+{"widthMm":200,"improve":false,"valid":true,"lengthMm":475,"utilizationPercent":74.88385928362572,"unplaced":0,"candidates":12,"p50ms":0.8605000000000018,"p95ms":0.98174999999992}
+{"widthMm":200,"improve":true,"valid":true,"lengthMm":475,"utilizationPercent":74.88385928362572,"unplaced":0,"candidates":36,"p50ms":1.5066249999999854,"p95ms":3.0461669999999685}
+{"widthMm":110,"improve":false,"valid":false,"lengthMm":0,"utilizationPercent":0,"unplaced":2,"candidates":4,"p50ms":0.8839590000000044,"p95ms":1.1130829999999605}
+{"widthMm":110,"improve":true,"valid":false,"lengthMm":0,"utilizationPercent":0,"unplaced":2,"candidates":12,"p50ms":1.40887500000008,"p95ms":1.9812500000000455}

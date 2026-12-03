@@ -106,6 +106,16 @@ describe('Backend API Foundation & Auth Boundaries', () => {
     expect(blockedOrigin.headers['x-request-id']).toBeTruthy();
   });
 
+  it('keeps database diagnostics out of readiness responses and bounds client correlation identifiers', async () => {
+    const unavailable = createApp({ dbOverride: {
+      query: async () => { throw new Error('Private database connection diagnostics'); },
+    } });
+    const response = await request(unavailable).get('/api/v1/ready').set('X-Request-Id', 'x'.repeat(129)).expect(503);
+    expect(response.body.data).toEqual({ status: 'degraded', database: { connected: false } });
+    expect(response.headers['x-request-id']).toMatch(/^req_[0-9a-f-]{36}$/);
+    await request(createApp({ dbOverride: null })).get('/api/v1/ready').expect(503);
+  });
+
   it('computes deterministic CAD preview and validates out-of-range measurements cleanly as 422', async () => {
     const app = buildTestApp();
 

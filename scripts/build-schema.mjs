@@ -25,5 +25,11 @@ const parts = migrationFiles.map((file) => {
   return `-- >>> BEGIN MIGRATION: ${file}\n${sql}\n-- <<< END MIGRATION: ${file}\n`;
 });
 
-writeFileSync(outputPath, header + parts.join('\n'), 'utf8');
-console.log(`Generated ${outputPath} from ${migrationFiles.length} migration files.`);
+const schema = header + parts.join('\n');
+if (process.argv.includes('--check')) {
+  if (readFileSync(outputPath, 'utf8') !== schema) throw new Error('schema.sql is stale. Run pnpm db:build-schema.');
+  console.log(`Verified schema.sql against ${migrationFiles.length} ordered migrations.`);
+} else {
+  writeFileSync(outputPath, schema, 'utf8');
+  console.log(`Generated ${outputPath} from ${migrationFiles.length} migration files.`);
+}

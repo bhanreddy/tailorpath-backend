@@ -54,7 +54,8 @@ SELECT r.id, p.id FROM public.roles r JOIN public.permissions p ON (
   (r.code = 'tailor_staff' AND p.code IN ('studio.overview.read', 'studio.customers.read', 'studio.orders.read', 'studio.orders.write', 'cad.projects.read')) OR
   (r.code = 'vendor_owner' AND p.code IN ('vendor.products.write', 'vendor.orders.fulfill')) OR
   (r.code = 'technician' AND p.code IN ('technician.jobs.manage')) OR
-  (r.code IN ('admin', 'super_admin') AND p.code LIKE 'admin.%')
+  (r.code IN ('admin', 'super_admin') AND p.code IN (
+    'admin.kyc.approve','admin.catalog.moderate','admin.finance.reconcile','admin.settings.write'))
 )
 ON CONFLICT DO NOTHING;
 
@@ -178,9 +179,9 @@ INSERT INTO public.pattern_templates (id, code, name, garment_category, descript
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO public.pattern_template_versions (id, template_id, version_number, verification_status, canonical_unit, formula_spec_version, default_seam_allowance_mm, piece_definitions, verified_by_pattern_maker, verified_at) VALUES
-  ('44444444-4444-4444-8444-444444444001'::uuid, '33333333-3333-4333-8333-333333333001'::uuid, 1, 'verified', 'cm', 'tp-blouse-1.0.0', 12, '["front_center", "front_side_princess", "back_panel", "sleeve"]'::jsonb, 'Master Tailor Reference Board', now()),
-  ('44444444-4444-4444-8444-444444444002'::uuid, '33333333-3333-4333-8333-333333333002'::uuid, 1, 'verified', 'cm', 'tp-kurti-1.0.0', 15, '["front_bodice", "back_bodice", "sleeve"]'::jsonb, 'Master Tailor Reference Board', now()),
-  ('44444444-4444-4444-8444-444444444003'::uuid, '33333333-3333-4333-8333-333333333003'::uuid, 1, 'verified', 'cm', 'tp-sleeve-1.0.0', 12, '["sleeve"]'::jsonb, 'Master Tailor Reference Board', now()),
+  ('44444444-4444-4444-8444-444444444001'::uuid, '33333333-3333-4333-8333-333333333001'::uuid, 1, 'experimental', 'cm', 'tp-blouse-1.0.0', 12, '["front_center", "front_side_princess", "back_panel", "sleeve"]'::jsonb, NULL, NULL),
+  ('44444444-4444-4444-8444-444444444002'::uuid, '33333333-3333-4333-8333-333333333002'::uuid, 1, 'experimental', 'cm', 'tp-kurti-1.0.0', 15, '["front_bodice", "back_bodice", "sleeve"]'::jsonb, NULL, NULL),
+  ('44444444-4444-4444-8444-444444444003'::uuid, '33333333-3333-4333-8333-333333333003'::uuid, 1, 'experimental', 'cm', 'tp-sleeve-1.0.0', 12, '["sleeve"]'::jsonb, NULL, NULL),
   ('44444444-4444-4444-8444-444444444004'::uuid, '33333333-3333-4333-8333-333333333004'::uuid, 1, 'experimental', 'cm', 'tp-shirt-0.9.0-exp', 12, '["front", "back", "yoke", "sleeve", "collar"]'::jsonb, NULL, NULL)
 ON CONFLICT (template_id, version_number) DO NOTHING;
 
@@ -195,7 +196,7 @@ INSERT INTO public.pattern_parameters (template_version_id, param_key, label, ca
 ON CONFLICT (template_version_id, param_key) DO NOTHING;
 
 INSERT INTO public.cad_validation_cases (id, template_version_id, case_name, input_measurements_cm, expected_dimensions_cm, tolerance_cm, supplied_by) VALUES
-  ('55555555-5555-4555-8555-555555555001'::uuid, '44444444-4444-4444-8444-444444444001'::uuid, 'Size 36 Standard Princess Blouse', '{"bust_cm": 91.5, "waist_cm": 76.0, "shoulder_cm": 37.0, "length_cm": 37.0, "armhole_cm": 41.0, "sleeve_length_cm": 23.0, "apex_cm": 25.5}'::jsonb, '{"quarter_bust_with_ease_cm": 24.13, "quarter_waist_cm": 19.0, "armhole_depth_cm": 16.4}'::jsonb, 0.15, 'Senior Pattern Maker Reference Fixture')
+  ('55555555-5555-4555-8555-555555555001'::uuid, '44444444-4444-4444-8444-444444444001'::uuid, 'Size 36 Standard Princess Blouse', '{"bust_cm": 91.5, "waist_cm": 76.0, "shoulder_cm": 37.0, "length_cm": 37.0, "armhole_cm": 41.0, "sleeve_length_cm": 23.0, "apex_cm": 25.5}'::jsonb, '{"quarter_bust_with_ease_cm": 24.13, "quarter_waist_cm": 19.0, "armhole_depth_cm": 16.4}'::jsonb, 0.15, 'Legacy arithmetic fixture (unreviewed)')
 ON CONFLICT (id) DO NOTHING;
 
 -- 6. Commission Rules, Subscription Plans, Pattern Licenses, Feature Flags & Settings

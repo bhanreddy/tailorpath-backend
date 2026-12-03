@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-01",
+  "status": "NOT READY",
+  "languageRuntime": "v24.18.0",
+  "packageManager": "11.21.0",
+  "databaseMigrations": 68,
+  "latestMigration": "0068_background_job_lease_index.sql",
+  "fingerprintDefinition": "For each sorted path, append the UTF-8 repository-relative path, a NUL byte and the raw SHA-256 of its bytes. Apply SHA-256 to that stream.",
+  "repositories": {
+    "backend": {
+      "baseCommit": "12db7005888a476a767b3a277c645b8b65e927ce",
+      "worktreeHasChanges": true,
+      "worktreeSource": {
+        "sha256": "d3324d321bd3db859c8f0c07aa19c5c910df602948bd5a003567410837e5a11c",
+        "files": 228
+      },
+      "lockfileSha256": "afbe50803b8877dddc6490a7c55d4f6c2c1c430c6480bfcfb709450ac70e510c",
+      "localVerificationBuildPath": "backend/dist/phase13-verification",
+      "localVerificationBuild": {
+        "sha256": "7649febafb5cef73b0b542fd35f94101537978a4cfe62199a9380c2b8b530153",
+        "files": 208
+      }
+    },
+    "frontend": {
+      "baseCommit": "d56dbb8553dd8f912700d7012af49a91ae840c43",
+      "worktreeHasChanges": true,
+      "worktreeSource": {
+        "sha256": "fac8a7d001b55aeb6b49b02a2e484ca6c36d7a9f1a232b885bedb84b89d964df",
+        "files": 312
+      },
+      "lockfileSha256": "8d76984b4c88e4d0c8225ad288ab251bd6088229f1d1432cf3306dd410be15a8",
+      "localVerificationBuildPath": "frontend/dist/phase13-verification",
+      "localVerificationBuild": {
+        "sha256": "0212143a2c78113a0c212fa694a1cbbf206695b4873bdf2ea3e05cd98c369d0d",
+        "files": 180
+      }
+    }
+  },
+  "generatedContracts": {
+    "backend/openapi.json": "97658c4e475057ac2456de2cb829de06e31f7644fab872919d2ecbfe522eef6e",
+    "backend/schema.sql": "3bd3c9d343baa7de396a086ddc0a89c1d4a1b6ef815984328fbca40ea1a04dd9",
+    "frontend/src/types/api.generated.ts": "1a012eb03327d93c720a9b56e164043739c89ca2b76fb1baa98b4a70634dcf13",
+    "frontend/src/features/cad/engine-generated/manifest.json": "30e904281d067254e844fd829bea7b5acd62c682adda683269a6a21e2e58daab"
+  }
+}

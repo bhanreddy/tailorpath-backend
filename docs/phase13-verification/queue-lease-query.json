@@ -1,0 +1,28 @@
+{
+  "postgres": "18.3",
+  "device": "Apple M2, 24 GiB",
+  "completedRows": 99960,
+  "expiredRunningRows": 40,
+  "before": {
+    "executionMs": [
+      6.162,
+      6.157,
+      6.141,
+      6.354,
+      6.036
+    ],
+    "plan": "sequential scan",
+    "fullPlanSharedBufferHits": 1680
+  },
+  "after": {
+    "executionMs": [
+      0.065,
+      0.029,
+      0.025,
+      0.023,
+      0.055
+    ],
+    "plan": "partial index scan",
+    "fullPlanSharedBufferHits": 42
+  }
+}

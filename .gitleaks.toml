@@ -1,0 +1,11 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified SHA-256 checksums of the generated OpenAPI spec and TypeScript types"
+condition = "AND"
+paths = ['^docs/phase13-verification/snapshot\.json$']
+regexes = [
+  '^97658c4e475057ac2456de2cb829de06e31f7644fab872919d2ecbfe522eef6e$',
+  '^1a012eb03327d93c720a9b56e164043739c89ca2b76fb1baa98b4a70634dcf13$',
+]

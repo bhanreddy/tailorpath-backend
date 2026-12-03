@@ -5,15 +5,19 @@ import { env, getAllowedOrigins } from './config/env.js';
 import { ForbiddenError } from './core/errors.js';
 import { buildOpenApiDocument } from './core/openapi.js';
 import type { DatabaseClient } from './database/pool.js';
+import type { RevenueCatClient } from './integrations/revenueCat.js';
+import type { VideoProvider } from './integrations/video.js';
 import type { AuthenticateDeps } from './middleware/authenticate.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
-import { standardRateLimiter } from './middleware/rateLimit.js';
+import { standardRateLimiter, webhookRateLimiter } from './middleware/rateLimit.js';
 import { requestContextMiddleware } from './middleware/requestContext.js';
 import { createApiV1Router } from './modules/index.js';
 
 export interface CreateAppOptions {
   dbOverride?: DatabaseClient | null;
   authDeps?: AuthenticateDeps;
+  videoProvider?: VideoProvider | null;
+  digitalBilling?: RevenueCatClient | null;
 }
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -21,7 +25,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const allowedOrigins = getAllowedOrigins();
 
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', env.TRUST_PROXY_HOPS);
   app.use(requestContextMiddleware);
   app.use(helmet());
   app.use(
@@ -41,9 +45,19 @@ export function createApp(options: CreateAppOptions = {}): Express {
     })
   );
 
-  // Capture raw unparsed body strictly on payment webhook routes for HMAC signature verification
+  app.use((req, res, next) => {
+    if (req.path === '/api/v1/health' || req.path === '/api/v1/ready' ||
+        req.path.startsWith('/api/v1/webhooks/')) {
+      next();
+      return;
+    }
+    standardRateLimiter(req, res, next);
+  });
+
+  // Capture raw unparsed body on signed provider webhook routes for HMAC signature verification
   app.use(
     '/api/v1/webhooks',
+    webhookRateLimiter,
     express.raw({ type: 'application/json', limit: '512kb' }),
     (req: Request, _res, next) => {
       if (Buffer.isBuffer(req.body)) {
@@ -54,18 +68,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
   );
 
   app.use(express.json({ limit: '1mb' }));
-  app.use((req, res, next) => {
-    // Do not exhaust browse IP quota on infra probes or signed payment webhooks
-    if (
-      req.path === '/api/v1/health' ||
-      req.path === '/api/v1/ready' ||
-      req.path.startsWith('/api/v1/webhooks')
-    ) {
-      next();
-      return;
-    }
-    standardRateLimiter(req, res, next);
-  });
 
   const apiRouter = createApiV1Router(options);
   const openApiDoc = buildOpenApiDocument(env.APP_VERSION);

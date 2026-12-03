@@ -1,0 +1,7 @@
+# Operational financial ledger
+
+Each journal has an immutable group keyed by kind and business reference. A deferred database constraint requires two or more lines, one currency and equal total debits and credits. Entries are immutable. Sources are the verified capture, approved and confirmed provider refund, separate COD remittance evidence or the frozen vendor commission calculation.
+
+The inherited `escrow_holding` account type denotes provider clearing in this operational journal. The application has no wallet and does not independently hold money. The payable recognition redistributes the eligible sale into vendor payable, commission and tax liabilities. Unallocated shipping, TCS, withholding, chargebacks, gateway fees and external settlement statements require accountant-approved posting and reconciliation rules before launch.
+
+Invoices and eligible credit notes freeze legal issuer, bill-to and ship-to, place of supply, HSN/SAC, quantity, inclusive tax and source amounts. The worker publishes the immutable numbered snapshot to a private bucket. Number sequences are unique per GSTIN, fiscal year and kind. The B2B path requires approved operator-supplied billing fields and GSTIN if applicable. Validate invoice timing, signatures, IRN applicability, GST treatment, TCS, statutory statements and bookkeeping before enabling issuance or use. [CBIC invoice rules](https://cbic-gst.gov.in/gst-invoice-rules.html), [CBIC GST Act materials](https://cbic-gst.gov.in/pdf/CGST-Act-Updated-31082021.pdf).

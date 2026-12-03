@@ -1,0 +1,7 @@
+# Store-managed local delivery
+
+A branch operator's setup is reviewed through existing commerce operations. Configure destination PIN, fixed fee, tax rate, minimum order, optional free-delivery threshold, aggregate weight limit, maximum measured product edge, max active orders and branch operating hours. The quote requires a current owned Indian address and one active branch stock location covering the selected cart. Unknown product weight or dimensions disqualify the cart. A branch reaches capacity when the configured number of orders for the PIN are active.
+
+`POST /delivery/quotes` creates a normal 15-minute Commerce checkout quote. Confirmation locks the branch, validates the current tariff and capacity and recalculates the commercial snapshot. A changed fee or expired quote requires a new quote and customer confirmation. This is a standard service with no promised ETA and online payment only. The address snapshot is visible to the customer and authorized seller fulfillment staff.
+
+Staff record the packed order and actual branch dispatch. The existing shipment stores the branch-managed reference and tracking events. The authenticated buyer confirms receipt. Existing exception and return-to-origin operations remain available through Commerce. Third-party local quotes and assignment, scheduled and same-day promises, courier proof and live tracking need separate provider activation and verification. National carrier tracking remains in the existing Shiprocket adapter. [Logistics integration](LOGISTICS_INTEGRATION.md).

@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '@electric-sql/pglite';
+import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
 import type { QueryResult, QueryResultRow } from 'pg';
 import type { DatabaseClient } from '../../src/database/pool.js';
@@ -14,50 +15,17 @@ export interface TestPostgresContext {
   db: DatabaseClient;
 }
 
-export async function createTestDatabase(): Promise<TestPostgresContext> {
+export async function createTestDatabase(beforeMigration?: (name:string,db:PGlite)=>Promise<void>): Promise<TestPostgresContext> {
   const pg = await PGlite.create({
-    extensions: { pg_trgm },
+    extensions: { pg_trgm, btree_gist },
   });
 
   // Minimal Supabase auth & role shim so full schema.sql + RLS tests execute inside PGlite
-  await pg.exec(`
-    DO $$
-    BEGIN
-      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-        CREATE ROLE anon NOLOGIN;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-        CREATE ROLE authenticated NOLOGIN;
-      END IF;
-    END $$;
-
-    CREATE SCHEMA IF NOT EXISTS auth;
-    CREATE TABLE IF NOT EXISTS auth.users (
-      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-      email text,
-      email_confirmed_at timestamptz DEFAULT now(),
-      phone text,
-      phone_confirmed_at timestamptz,
-      deleted_at timestamptz,
-      created_at timestamptz NOT NULL DEFAULT now()
-    );
-    CREATE TABLE auth.sessions (id uuid PRIMARY KEY, user_id uuid NOT NULL REFERENCES auth.users(id), not_after timestamptz);
-    CREATE SCHEMA storage;
-    CREATE TABLE storage.buckets (id text PRIMARY KEY,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
-    CREATE TABLE storage.objects (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),bucket_id text,name text);
-    GRANT USAGE ON SCHEMA storage TO anon,authenticated;
-    GRANT SELECT,INSERT ON storage.objects TO anon,authenticated;
-    CREATE OR REPLACE FUNCTION auth.uid()
-    RETURNS uuid
-    LANGUAGE sql
-    STABLE
-    AS $$
-      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
-    $$;
-  `);
+  await pg.exec(readFileSync(join(__dirname, 'supabase-shim.sql'), 'utf8'));
 
   const migrations = join(backendRoot, 'supabase', 'migrations');
   for (const file of readdirSync(migrations).filter((name) => name.endsWith('.sql')).sort()) {
+    await beforeMigration?.(file,pg);
     await pg.exec(readFileSync(join(migrations, file), 'utf8'));
   }
 

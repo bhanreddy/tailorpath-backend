@@ -14,6 +14,9 @@ const memberWrite = z.strictObject({
     'organization.members.manage': z.boolean().optional(),
     'finance.view': z.boolean().optional(),
     'orders.manage': z.boolean().optional(),
+    'marketplace.catalog': z.boolean().optional(),
+    'marketplace.inventory': z.boolean().optional(),
+    'marketplace.offers': z.boolean().optional(),
   }).optional(),
 });
 const inviteInput = z.strictObject({ email, target_role: memberRole });
@@ -23,7 +26,7 @@ const safeOrg = "to_jsonb(o)-'metadata'-'pan'-'gstin'";
 
 export const workspaceSchema = z.object({
   id: z.string(), type: z.enum(['customer','organization','tailor_studio','vendor','technician','creator','admin']),
-  label: z.string(), subtitle: z.string(), organizationId: id.optional(), role: z.string(),
+  label: z.string(), subtitle: z.string(), organizationId: id.optional(), role: z.string(), fulfillmentOnly: z.boolean().optional(),
 });
 const workspaceOutput = z.object({ workspaces: z.array(workspaceSchema) });
 
@@ -40,25 +43,43 @@ export function mountOrganizationRoutes(router: Router, db: DatabaseClient | nul
         workspaces.push({ id: org.organizationId, type: 'organization', label: org.name,
           subtitle: 'Organization', role: org.memberRole, organizationId: org.organizationId });
       }
-      const capabilities = await rows<{ organization_id: string; code: string; trade_name: string; member_role: string }>(db, `
-        SELECT ur.organization_id,r.code,o.trade_name,m.member_role FROM public.user_roles ur
+      const capabilities = await rows<{ organization_id: string; code: string; trade_name: string; member_role: string; fulfillment_only: boolean }>(db, `
+        SELECT ur.organization_id,r.code,o.trade_name,m.member_role,false AS fulfillment_only FROM public.user_roles ur
         JOIN public.roles r ON r.id=ur.role_id
         JOIN public.organizations o ON o.id=ur.organization_id AND o.is_active AND o.verification_status='approved'
         JOIN public.organization_members m ON m.organization_id=o.id AND m.user_id=ur.user_id AND m.status='active'
-        WHERE ur.user_id=$1 AND ur.is_active AND r.code IN ('tailor_owner','boutique_owner','tailor_staff','vendor_owner','vendor_staff')
-        ORDER BY o.trade_name,o.id,r.code`, [auth.userId]);
+        WHERE ur.user_id=$1 AND ur.is_active AND r.code IN ('tailor_owner','boutique_owner','tailor_staff')
+        UNION ALL
+        SELECT o.id,'tailor_staff',o.trade_name,m.member_role,false FROM public.organizations o
+        JOIN public.organization_members m ON m.organization_id=o.id AND m.user_id=$1 AND m.status='active'
+        JOIN public.tailor_businesses b ON b.organization_id=o.id
+        WHERE o.is_active AND o.verification_status='approved' AND o.org_type IN ('tailor_business','boutique')
+        UNION ALL
+        SELECT o.id,'vendor_staff',o.trade_name,m.member_role,
+          NOT (v.is_active AND v.verification_status='approved' AND o.verification_status='approved')
+        FROM public.vendors v JOIN public.organizations o ON o.id=v.organization_id AND o.is_active
+        JOIN public.organization_members m ON m.organization_id=o.id AND m.user_id=$1 AND m.status='active'
+        WHERE (v.is_active AND v.verification_status='approved' AND o.verification_status='approved' AND (
+          public.identity_org_permission($1,o.id,'marketplace.catalog') OR
+          public.identity_org_permission($1,o.id,'marketplace.inventory') OR
+          public.identity_org_permission($1,o.id,'marketplace.offers')))
+        OR (v.verification_status IN ('approved','suspended','reverification_required')
+          AND o.verification_status IN ('approved','suspended','reverification_required')
+          AND public.identity_org_permission($1,o.id,'commerce.fulfill'))
+        ORDER BY trade_name,organization_id,code`, [auth.userId]);
       for (const capability of capabilities) {
         const type = capability.code.startsWith('vendor') ? 'vendor' : 'tailor_studio';
         const workspaceId = `${type}:${capability.organization_id}`;
         if (workspaces.some((workspace) => workspace.id === workspaceId)) continue;
         workspaces.push({ id: workspaceId, type, label: capability.trade_name,
-          subtitle: type === 'vendor' ? 'Vendor workspace' : 'Tailor Studio', role: capability.member_role,
+          subtitle: type === 'vendor' ? (capability.fulfillment_only ? 'Existing orders and returns' : 'Vendor workspace') : 'Tailor Studio',
+          fulfillmentOnly: capability.fulfillment_only || undefined, role: capability.member_role,
           organizationId: capability.organization_id });
       }
       if (auth.roles.includes('technician')) workspaces.push({ id: 'technician', type: 'technician', label: 'Technician workspace', subtitle: 'Approved professional', role: 'technician' });
       const creatorRole = auth.roles.includes('creator') ? 'creator' : auth.roles.includes('trainer') ? 'trainer' : null;
       if (creatorRole) workspaces.push({ id: 'creator', type: 'creator', label: 'Creator workspace', subtitle: 'Approved professional', role: creatorRole });
-      if (auth.permissions.includes('admin.access') || auth.roles.includes('super_admin')) {
+      if ((await rows<{ allowed: boolean }>(db, 'SELECT public.admin_has_workspace($1) AS allowed', [auth.userId]))[0]?.allowed) {
         workspaces.push({ id: 'admin', type: 'admin', label: 'Administration', subtitle: 'Platform operations', role: 'operator' });
       }
       return { workspaces };

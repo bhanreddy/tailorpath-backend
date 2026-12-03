@@ -11,7 +11,7 @@ const secret = 'fixture-only-secret-64b29b2cca1e4d48';
 const key = new TextEncoder().encode(secret);
 
 async function token(user: { id: string; session: string }, options?: { issuer?: string; expired?: boolean; audience?: string; secret?: string }) {
-  return new SignJWT({ session_id: user.session, user_metadata: { role: 'super_admin', phone_verified: true } })
+  return new SignJWT({ session_id: user.session, aal: 'aal2', amr: [{ method: 'totp', timestamp: Math.floor(Date.now() / 1000) }], user_metadata: { role: 'super_admin', phone_verified: true } })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(user.id).setIssuer(options?.issuer ?? issuer).setAudience(options?.audience ?? 'authenticated')
     .setExpirationTime(options?.expired ? Math.floor(Date.now() / 1000) - 60 : '1h')
@@ -42,6 +42,7 @@ describe('Identity and workspace authorization through the real API', () => {
       SUPABASE_URL: issuer.replace('/auth/v1',''), SUPABASE_JWT_SECRET: secret,
     }) } });
     await send('get','/profile',admin.token).expect(200);
+    await ctx.db.query("INSERT INTO auth.mfa_factors(user_id,factor_type,status) VALUES ($1,'totp','verified')", [admin.id]);
     await ctx.db.query(`INSERT INTO public.user_roles(user_id,role_id)
       SELECT $1,id FROM public.roles WHERE code='admin'`, [admin.id]);
   });

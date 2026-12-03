@@ -1,0 +1,10 @@
+{
+  "postgres": "17.12",
+  "retainedjobs": 1,
+  "leaseindex": true,
+  "clientstockview": false,
+  "publicproducttitle": true,
+  "publictables": 263,
+  "tableswithrls": 263,
+  "migrations": 68
+}

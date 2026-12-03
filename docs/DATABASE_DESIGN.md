@@ -123,3 +123,26 @@ Query plans (`EXPLAIN (ANALYZE, BUFFERS)`) are run during vertical slice integra
 - **Measurement records, custom design attachments, and CAD projects:** Deleted or unlinked from PII within **30 days** of verified account erasure request unless tied to an open tailoring order.
 - **Idempotency keys & expired sessions:** Purged via scheduled background cleanup job after **7–30 days**.
 - **Soft deletion (`deleted_at`):** Used only on user-recoverable catalog/business entities (`products`, `tailor_customers`, `cad_projects`, `videos`); never used to mask ledger/audit history.
+
+## Phase 03 marketplace migration map
+
+- `0012_marketplace_catalog.sql` extends products, variants, categories, offers and inventory. It adds inherited attribute assignments, normalized variant values, exact units, seller SKUs, stock locations, discovery entities and marketplace RLS.
+- `0013_marketplace_operations.sql` adds seller provisioning, revision history, moderation decisions, offer validation and stock mutation functions.
+- `0014_marketplace_discovery.sql` adds public projections, authoritative quotes, verified purchase ratings and indexed search.
+- `0015_marketplace_workspaces.sql` adds admin mutations, private media workflow, saved-product writes and transactional CSV jobs.
+- `0016_marketplace_operational_controls.sql` adds dry-run imports, stock alerts and sync indexing, store links, vendor collections, account erasure cleanup and analytics retention.
+
+Public reads run through API projections. New marketplace tables enable RLS and revoke Data API access by default. The previous limited, read-only catalog RLS projection remains for compatibility. Regenerate `backend/schema.sql` with `pnpm db:build-schema`.
+
+Use the development-only [marketplace fixture](../supabase/fixtures/marketplace.sql) in a disposable database with `SET app.allow_marketplace_fixtures='on'` in the same session. The fixtures contain two seller offers on one machine, fabric in fractional units, a wholesale-only spool offer, a suspended offer, an out-of-stock variant and a seller proposal.
+
+## Phase 04 commerce migrations
+
+- 0017 and 0018 introduce authoritative cart and checkout snapshots, delivery tariffs, promotions and exact SKU reservations.
+- 0019 and 0020 add the durable provider inbox, unique captures, immutable posting groups, fulfillment, returns, refunds, verified reviews and order support.
+- 0021 and 0022 add reconciliation scheduling, COD remittance evidence, frozen commission policies and independently approved settlement records.
+- 0023 and 0024 add immutable issued commerce documents, replacement shipments and signed refund event application.
+
+## Phase 09 video domain
+
+Migrations 0055 to 0057 extend the existing creator and video records. They isolate upload sessions, state history, provider events, public eligibility, interactions, watch sessions, moderation reports, video commerce references and referral attribution. [Video platform architecture](VIDEO_PLATFORM_ARCHITECTURE.md)

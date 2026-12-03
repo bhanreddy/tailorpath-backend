@@ -3,8 +3,8 @@ import type { NextFunction, Request, Response } from 'express';
 import { logger } from '../core/logger.js';
 
 export function requestContextMiddleware(req: Request, res: Response, next: NextFunction): void {
-  const incomingId = req.header('x-request-id');
-  const requestId = incomingId && incomingId.trim().length > 0 ? incomingId.trim() : `req_${randomUUID()}`;
+  const incomingId = req.header('x-request-id')?.trim();
+  const requestId = incomingId && /^[a-z0-9_-]{1,128}$/i.test(incomingId) ? incomingId : `req_${randomUUID()}`;
   const startHr = process.hrtime.bigint();
 
   res.locals['requestId'] = requestId;
@@ -16,7 +16,7 @@ export function requestContextMiddleware(req: Request, res: Response, next: Next
       {
         requestId,
         method: req.method,
-        path: req.originalUrl,
+        path: req.baseUrl + req.path,
         statusCode: res.statusCode,
         durationMs: Math.round(durationMs * 100) / 100,
       },

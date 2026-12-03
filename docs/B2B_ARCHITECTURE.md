@@ -1,0 +1,11 @@
+# Institutional commerce architecture
+
+The institutional module runs inside the Express modular monolith. The API binds the active organization through the existing authenticated workspace mechanism. Dedicated database commands cover institutional configuration, requisitions and approvals, sourcing, purchase orders and physical sample decisions. PostgreSQL owns commercial transitions and mutable resource counts. The shared audit log, outbox, idempotency store and worker support these commands.
+
+- Institution onboarding extends the existing organization and partner application lifecycle. Institutional capabilities attach to existing memberships and inherit existing account and organization suspension. Supplier visibility uses the existing verified vendor or Tailor Studio business records.
+- Sourcing extends the legacy RFQ and quote headers. The new flow requires a requisition, immutable versions, and approved allocations. Previous rows stay historical and outside active B2B projection queries.
+- The purchase order and sample service consumes immutable allocations and verified actors. A future manufacturing release must combine order acknowledgement and sample evidence with applicable contract, capacity, material, inventory and payment gates.
+
+The benchmarks were Oracle Purchasing's separation of requisition funding and purchase commitments, SAP Ariba's versioned and sealed sourcing process, and Dynamics 365's separation of production, receipt and inspection. TailorPath reserves the requisition budget at final approval, seals competing quotes until the RFQ deadline and records sample inspection separately from order acknowledgement. Later integration needs to preserve those boundaries. [Oracle procurement budget control](https://docs.oracle.com/en/cloud/saas/procurement/25c/oaprc/how-funds-are-reserved-for-requisitions.html) · [SAP guided sourcing](https://help.sap.com/docs/strategic-sourcing/managing-events-with-guided-sourcing/guided-sourcing-event-features) · [Dynamics 365 quality associations](https://learn.microsoft.com/en-us/dynamics365/supply-chain/inventory/quality-associations)
+
+[Procurement](INSTITUTIONAL_PROCUREMENT.md) · [Sourcing](RFQ_ENGINE.md) · [Purchase orders](PURCHASE_ORDER_ARCHITECTURE.md) · [Phase 11 verification](PHASE_11_IMPLEMENTATION_REPORT.md)

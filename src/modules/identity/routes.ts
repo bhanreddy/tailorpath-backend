@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { DatabaseClient } from '../../database/pool.js';
 import type { createAuthenticateMiddleware } from '../../middleware/authenticate.js';
+import { mountAdminFoundation } from '../admin/routes.js';
 import { mountGuestDiscovery } from './discovery.js';
 import { mountAdminRoutes } from './admin.js';
 import { mountOrganizationRoutes } from './organizations.js';
@@ -22,5 +23,6 @@ export function createIdentityRouter(authenticate: ReturnType<typeof createAuthe
   mountOrganizationRoutes(router, db);
   mountPartnerRoutes(router, db);
   mountAdminRoutes(router, db);
+  mountAdminFoundation(router, db);
   return router;
 }

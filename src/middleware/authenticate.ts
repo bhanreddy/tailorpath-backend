@@ -9,6 +9,10 @@ import { getPool } from '../database/pool.js';
 import { z } from 'zod';
 
 const uuid = z.uuid();
+const authenticationMethods = z.array(z.object({
+  method: z.string(),
+  timestamp: z.number().int().nonnegative(),
+})).max(32);
 
 export type JwtVerifier = (token: string) => Promise<JWTPayload>;
 
@@ -110,7 +114,7 @@ export async function loadUserAuthContext(
      LEFT JOIN public.role_permissions rp ON rp.role_id = r.id
      LEFT JOIN public.permissions p ON p.id = rp.permission_id
      WHERE ur.user_id = $1
-       AND ur.is_active = true
+       AND ur.is_active = true AND ur.grant_status = 'approved'
        AND (
          ur.organization_id IS NULL
          OR ($2::uuid IS NOT NULL AND ur.organization_id = $2::uuid AND r.scope = 'organization')
@@ -123,7 +127,7 @@ export async function loadUserAuthContext(
     roles.add('organization_staff');
     const orgPermissions = await db.query<{ code: string }>(
       `SELECT p.code FROM public.permissions p
-       WHERE (p.code LIKE 'organization.%' OR p.code IN ('orders.manage','finance.view'))
+       WHERE (p.code LIKE 'organization.%' OR p.code LIKE 'studio.%' AND p.code<>'studio.manage' OR p.code LIKE 'marketplace.%' AND p.code<>'marketplace.manage' OR p.code IN ('orders.manage','finance.view','commerce.fulfill'))
          AND p.code <> 'organization.create' AND public.identity_org_permission($1,$2,p.code)`,
       [userId, requestedOrgId]
     );
@@ -215,6 +219,15 @@ export function createAuthenticateMiddleware(deps: AuthenticateDeps = {}) {
           typeof payload.exp === 'number' ? payload.exp : undefined,
           requestedOrgId
         );
+        if (typeof sessionId === 'string') req.auth.sessionId = sessionId;
+        if (payload.aal === 'aal1' || payload.aal === 'aal2') req.auth.assuranceLevel = payload.aal;
+        const methods = authenticationMethods.safeParse(payload.amr);
+        if (methods.success) {
+          const now = Math.floor(Date.now() / 1000);
+          const totpTimes = methods.data.filter(({ method, timestamp }) => method === 'totp' && timestamp <= now)
+            .map(({ timestamp }) => timestamp);
+          if (totpTimes.length) req.auth.lastTotpAt = Math.max(...totpTimes);
+        }
         next();
       } catch (err) {
         if (err instanceof UnauthorizedError || err instanceof ForbiddenError || err instanceof ServiceUnavailableError) {

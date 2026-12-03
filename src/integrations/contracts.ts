@@ -42,9 +42,22 @@ export interface LogisticsAdapter {
   }>;
 }
 
+export interface GeoPoint { lat: number; lng: number }
+
+export type GeocodingResult = {
+  items: (GeoPoint & { label: string; precision: string })[];
+  attribution: string;
+};
+
 export interface GeocodingAdapter {
   readonly providerName: string;
-  geocodePin(pinCode: string): Promise<{ city: string; state: string; lat: number; lng: number } | null>;
+  geocode(address: string): Promise<GeocodingResult>;
+  autocomplete(query: string): Promise<GeocodingResult>;
+  reverse(point: GeoPoint): Promise<GeocodingResult>;
+  roadRoute(origin: GeoPoint, destination: GeoPoint): Promise<{
+    roadDistanceMeters: number;
+    estimatedTravelSeconds: number;
+  } | null>;
 }
 
 export interface NotificationChannelAdapter {

@@ -21,6 +21,8 @@ export function getPool(): Pool | null {
       max: 20,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 5_000,
+      statement_timeout: 8_000,
+      idle_in_transaction_session_timeout: 10_000,
     });
 
     poolInstance.on('error', (err) => {
@@ -37,24 +39,21 @@ export async function closePool(): Promise<void> {
   }
 }
 
-export async function checkDatabaseReadiness(overrideClient?: DatabaseClient): Promise<{
+export async function checkDatabaseReadiness(overrideClient?: DatabaseClient | null): Promise<{
   connected: boolean;
   latencyMs?: number;
-  error?: string;
 }> {
-  const client = overrideClient ?? getPool();
+  const client = overrideClient === undefined ? getPool() : overrideClient;
   if (!client) {
-    return { connected: false, error: 'DATABASE_URL not configured' };
+    return { connected: false };
   }
   const started = Date.now();
   try {
     await client.query('SELECT 1 AS ok');
     return { connected: true, latencyMs: Date.now() - started };
   } catch (err) {
-    return {
-      connected: false,
-      error: err instanceof Error ? err.message : 'Database readiness probe failed',
-    };
+    logger.warn({ code: (err as { code?: string } | null)?.code }, 'Database readiness probe failed');
+    return { connected: false };
   }
 }
 

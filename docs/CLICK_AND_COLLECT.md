@@ -1,0 +1,9 @@
+# Click and collect
+
+A customer opens a branch, chooses a branch-stocked offer and continues through the existing cart. The customer can choose an available configured window or wait for the branch to mark the order ready. `POST /checkout/pickup` accepts an idempotency key and creates a 15-minute checkout quote. Confirmation prices the selected branch again, locks the inventory balances in deterministic order and reserves stock. The selected lines must be supplied together from one mapped inventory location. Shipping, pickup and walk-in inventory adjustments contend on the same balances.
+
+The branch receives a confirmed order after the existing payment capture rules run. Staff mark pickup ready. Unscheduled orders receive a 48-hour collection window. Scheduled orders retain their booked window, and the customer can change to another available slot while the order remains eligible. The customer may send an arrival notification from the order screen. The customer generates a six-digit code for the counter. Codes expire after 10 minutes or at the pickup deadline. Only a keyed digest is stored. The server allows five unsuccessful attempts per pickup. Generating a replacement code preserves the attempt count. Collection and inventory commitment happen in one transaction. Fulfillment routes cannot dispatch a pickup as a shipment.
+
+Expiration after readiness releases remaining stock and opens refunds against captured charges through Commerce. Self-service item cancellation uses the existing Commerce rules while the order is still confirmed or processing.
+
+Enable Razorpay and Commerce checkout, configure `PICKUP_CODE_SECRET` with at least 32 characters, and explicitly enable pickup at the branch. Collection covers all remaining order lines together. Invoices for pickup are issued after verified collection. Pay-at-pickup and partial handover remain open.
